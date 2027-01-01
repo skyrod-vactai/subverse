@@ -461,6 +461,12 @@ pub struct FlightSnapshot {
     pub arr_scheduled_ts: Option<i64>,
     pub arr_estimated_ts: Option<i64>,
     pub progress_pct: Option<i64>,
+    pub remaining_nm: Option<i64>,
+    pub eta_remaining_mins: Option<i64>,
+    pub dep_lat: Option<f64>,
+    pub dep_lon: Option<f64>,
+    pub arr_lat: Option<f64>,
+    pub arr_lon: Option<f64>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub altitude_ft: Option<i64>,
@@ -530,6 +536,7 @@ impl FlightSnapshot {
                     "🟢 Boarding".to_string()
                 }
             }
+            "waiting" => "⏳ Waiting for takeoff (ADS-B)".to_string(),
             "scheduled" => {
                 if delay >= DELAY_ALERT_THRESHOLD_MINS {
                     format!("🟡 Delayed +{delay}m")
@@ -929,6 +936,7 @@ fn parse_airlabs_response(flight: &NormalizedFlight, body: &serde_json::Value) -
         on_ground: None,
         source: "airlabs".to_string(),
         fetched_at_ms: now_epoch_ms(),
+        ..Default::default()
     })
 }
 
@@ -1074,6 +1082,136 @@ async fn fetch_opensky_by_hex(client: &reqwest::Client, hex: &str) -> Option<Ads
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdsbDbRoute {
+    pub airline_name: Option<String>,
+    pub dep_iata: Option<String>,
+    pub dep_name: Option<String>,
+    pub dep_city: Option<String>,
+    pub dep_lat: Option<f64>,
+    pub dep_lon: Option<f64>,
+    pub arr_iata: Option<String>,
+    pub arr_name: Option<String>,
+    pub arr_city: Option<String>,
+    pub arr_lat: Option<f64>,
+    pub arr_lon: Option<f64>,
+}
+
+pub fn parse_adsbdb_route(body: &serde_json::Value) -> Option<AdsbDbRoute> {
+    let fr = body.get("response")?.get("flightroute")?;
+    if fr.is_null() {
+        return None;
+    }
+    let airline_name = fr.get("airline").and_then(|a| json_str(a, "name"));
+    let orig = fr.get("origin");
+    let dest = fr.get("destination");
+    let dep_iata = orig.and_then(|o| json_str(o, "iata_code").or_else(|| json_str(o, "icao_code")));
+    let arr_iata = dest.and_then(|d| json_str(d, "iata_code").or_else(|| json_str(d, "icao_code")));
+    if dep_iata.is_none() && arr_iata.is_none() && airline_name.is_none() {
+        return None;
+    }
+    Some(AdsbDbRoute {
+        airline_name,
+        dep_iata,
+        dep_name: orig.and_then(|o| json_str(o, "name")),
+        dep_city: orig.and_then(|o| json_str(o, "municipality")),
+        dep_lat: orig.and_then(|o| json_f64(o, "latitude")),
+        dep_lon: orig.and_then(|o| json_f64(o, "longitude")),
+        arr_iata,
+        arr_name: dest.and_then(|d| json_str(d, "name")),
+        arr_city: dest.and_then(|d| json_str(d, "municipality")),
+        arr_lat: dest.and_then(|d| json_f64(d, "latitude")),
+        arr_lon: dest.and_then(|d| json_f64(d, "longitude")),
+    })
+}
+
+async fn fetch_adsbdb_route(
+    client: &reqwest::Client,
+    callsign_opt: Option<&str>,
+) -> Option<AdsbDbRoute> {
+    let cs = callsign_opt.map(str::trim).filter(|s| !s.is_empty())?;
+    let url = format!(
+        "https://api.adsbdb.com/v0/callsign/{}",
+        cs.to_ascii_uppercase()
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    parse_adsbdb_route(&body)
+}
+
+/// Great-circle distance in nautical miles.
+pub fn haversine_nm(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_NM: f64 = 3440.065;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    let c = 2.0 * a.clamp(0.0, 1.0).sqrt().asin();
+    EARTH_RADIUS_NM * c
+}
+
+/// Applies cached `adsbdb.com` route metadata (origin/destination airports + coords) and computes
+/// live Haversine remaining distance, flight progress %, and calculated ETA when airborne.
+pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: Option<&AdsbDbRoute>) {
+    if let Some(r) = route_opt {
+        if snap.airline_name.is_none() {
+            snap.airline_name = r.airline_name.clone();
+        }
+        if snap.dep_iata.is_none() {
+            snap.dep_iata = r.dep_iata.clone();
+        }
+        if snap.arr_iata.is_none() {
+            snap.arr_iata = r.arr_iata.clone();
+        }
+        if snap.dep_lat.is_none() {
+            snap.dep_lat = r.dep_lat;
+            snap.dep_lon = r.dep_lon;
+        }
+        if snap.arr_lat.is_none() {
+            snap.arr_lat = r.arr_lat;
+            snap.arr_lon = r.arr_lon;
+        }
+    }
+
+    if let (Some(lat), Some(lon), Some(alat), Some(alon)) =
+        (snap.lat, snap.lon, snap.arr_lat, snap.arr_lon)
+    {
+        let rem_nm = haversine_nm(lat, lon, alat, alon);
+        snap.remaining_nm = Some(rem_nm.round() as i64);
+        if let (Some(dlat), Some(dlon)) = (snap.dep_lat, snap.dep_lon) {
+            let total_nm = haversine_nm(dlat, dlon, alat, alon);
+            if total_nm > 10.0 && snap.progress_pct.is_none() {
+                let pct = ((1.0 - rem_nm / total_nm) * 100.0).clamp(0.0, 100.0).round() as i64;
+                snap.progress_pct = Some(pct);
+            }
+        }
+        // Compute live ETA from ground speed when airborne and no API ETA is present
+        let gs = snap.ground_speed_kt.unwrap_or(0);
+        if gs >= 80 && snap.status.eq_ignore_ascii_case("en-route") {
+            let rem_mins = ((rem_nm / (gs as f64)) * 60.0).round().max(1.0) as i64;
+            snap.eta_remaining_mins = Some(rem_mins);
+            if !snap.source.starts_with("airlabs") {
+                let eta_ts = (snap.fetched_at_ms / 1000) + rem_mins * 60;
+                snap.arr_estimated_ts = Some(eta_ts);
+                let hhmm = DateTime::<Utc>::from_timestamp(eta_ts, 0)
+                    .map(|dt| dt.format("%H:%M UTC").to_string())
+                    .unwrap_or_default();
+                let dur = if rem_mins >= 60 {
+                    format!("~{}h {:02}m", rem_mins / 60, rem_mins % 60)
+                } else {
+                    format!("~{rem_mins}m")
+                };
+                if !hhmm.is_empty() {
+                    snap.arr_estimated = Some(format!("{hhmm} ({dur})"));
+                }
+            }
+        }
+    }
+}
+
 async fn fetch_free_adsb(
     client: &reqwest::Client,
     hex_opt: Option<&str>,
@@ -1167,6 +1305,10 @@ pub struct WatchEntry {
     pub last_adsb_poll_ms: i64,
     pub landed_at_ms: Option<i64>,
     pub card_emitted_to: BTreeSet<String>,
+    #[serde(default)]
+    pub route_info: Option<AdsbDbRoute>,
+    #[serde(default)]
+    pub route_looked_up: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1557,7 +1699,15 @@ pub fn build_flight_card_item(
         pairs.push(("aircraft", val.fit()));
     }
     if let Some(pct) = snap.progress_pct {
-        pairs.push(("progress", format!("{pct}%").fit()));
+        let prog_str = match snap.remaining_nm {
+            Some(nm) if nm > 0 && !is_landed => format!("{pct}% ({nm} nm left)"),
+            _ => format!("{pct}%"),
+        };
+        pairs.push(("progress", prog_str.fit()));
+    } else if let Some(nm) = snap.remaining_nm {
+        if nm > 0 && !is_landed {
+            pairs.push(("remaining", format!("{nm} nm").fit()));
+        }
     }
     if let Some(pt) = snap.to_track_point() {
         pairs.push(("position", build_track_location_item(flight, &pt)));
@@ -1640,6 +1790,7 @@ fn parse_mock_snapshot(flight_code: &str, item: &Item) -> Option<FlightSnapshot>
         on_ground: get_b("on_ground?"),
         source: get_s("source").unwrap_or_else(|| "mock".to_string()),
         fetched_at_ms: get_i("fetched_at_ms").unwrap_or_else(now_epoch_ms),
+        ..Default::default()
     })
 }
 
@@ -1857,6 +2008,24 @@ async fn poll_watch_entry(
         let mut current = watch_snap.last_snapshot.clone();
         let mut updated = false;
 
+        // 1b. Look up route metadata once via free keyless adsbdb.com (origin/destination + coords)
+        let mut route_info = watch_snap.route_info.clone();
+        if !watch_snap.route_looked_up {
+            let cs = watch_snap
+                .flight
+                .flight_icao
+                .as_deref()
+                .unwrap_or(&watch_snap.flight.flight_iata);
+            route_info = fetch_adsbdb_route(client, Some(cs)).await;
+            if let Ok(mut st) = state_lock.lock() {
+                if let Some(w) = st.watches.get_mut(key) {
+                    w.route_info = route_info.clone();
+                    w.route_looked_up = true;
+                    st.save(cfg.state_path.as_deref());
+                }
+            }
+        }
+
         // 2. Try free ADS-B first if airborne or no AirLabs key or due for ADS-B tick
         let adsb_due = force_airlabs
             || now_ms.saturating_sub(watch_snap.last_adsb_poll_ms)
@@ -1874,16 +2043,44 @@ async fn poll_watch_entry(
                 .or(watch_snap.flight.flight_icao.as_deref());
             if let Some(obs) = fetch_free_adsb(client, hex_ref, icao_ref).await {
                 got_live_adsb = true;
-                current = Some(merge_adsb_into_snapshot(
+                let was_airborne = current
+                    .as_ref()
+                    .is_some_and(|s| s.status.eq_ignore_ascii_case("en-route") && s.altitude_ft.unwrap_or(0) > 1500);
+                let mut merged = merge_adsb_into_snapshot(
                     current.as_ref(),
                     &watch_snap.flight,
                     &obs,
-                ));
+                );
+                enrich_snapshot_with_route_and_eta(&mut merged, route_info.as_ref());
+                if was_airborne
+                    && obs.on_ground == Some(true)
+                    && merged.remaining_nm.is_some_and(|nm| nm < 25)
+                {
+                    merged.status = "landed".to_string();
+                    merged.arr_actual = Some(format_utc_hhmm(now_ms));
+                }
+                current = Some(merged);
                 updated = true;
                 if let Ok(mut st) = state_lock.lock() {
                     if let Some(w) = st.watches.get_mut(key) {
                         w.last_adsb_poll_ms = now_ms;
                     }
+                }
+            } else if let Some(ref prev) = current {
+                // Keyless landing heuristic: dropped off ADS-B for >= 10m after descending near destination
+                if cfg.airlabs_api_key.is_none()
+                    && prev.status.eq_ignore_ascii_case("en-route")
+                    && prev.altitude_ft.unwrap_or(99_999) < 4000
+                    && prev.remaining_nm.is_some_and(|nm| nm < 25)
+                    && now_ms.saturating_sub(prev.fetched_at_ms) >= 10 * 60 * 1000
+                {
+                    let mut landed = prev.clone();
+                    landed.status = "landed".to_string();
+                    landed.on_ground = Some(true);
+                    landed.arr_actual = Some(format_utc_hhmm(now_ms));
+                    landed.fetched_at_ms = now_ms;
+                    current = Some(landed);
+                    updated = true;
                 }
             }
         }
@@ -1922,6 +2119,7 @@ async fn poll_watch_entry(
                                 al_snap.heading_deg = al_snap.heading_deg.or(prev.heading_deg);
                             }
                         }
+                        enrich_snapshot_with_route_and_eta(&mut al_snap, route_info.as_ref());
                         current = Some(al_snap);
                         updated = true;
                     }
@@ -1931,6 +2129,40 @@ async fn poll_watch_entry(
                     }
                 }
             }
+        }
+
+        // 4. First-time keyless card: emit an immediate waiting card with adsbdb.com route info
+        // so the user sees the route and track stream right away instead of silence before takeoff.
+        if !updated && current.is_none() && watch_snap.last_snapshot.is_none() {
+            let mut waiting = FlightSnapshot {
+                flight_iata: watch_snap.flight.flight_iata.clone(),
+                flight_icao: watch_snap.flight.flight_icao.clone(),
+                flight_date: watch_snap.flight.flight_date.clone(),
+                airline_name: airline_name_for_code(
+                    &watch_snap.flight.flight_iata[..2.min(watch_snap.flight.flight_iata.len())],
+                )
+                .map(ToString::to_string),
+                status: "waiting".to_string(),
+                source: if route_info.is_some() {
+                    "adsbdb+adsb.lol".to_string()
+                } else {
+                    "adsb.lol".to_string()
+                },
+                fetched_at_ms: now_ms,
+                ..Default::default()
+            };
+            enrich_snapshot_with_route_and_eta(&mut waiting, route_info.as_ref());
+            current = Some(waiting);
+            updated = true;
+        } else if !updated
+            && force_airlabs
+            && current.is_some()
+            && watch_snap
+                .followers
+                .iter()
+                .any(|f| !watch_snap.card_emitted_to.contains(f))
+        {
+            updated = true;
         }
 
         if updated {
@@ -2233,6 +2465,8 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                                             last_adsb_poll_ms: 0,
                                             landed_at_ms: None,
                                             card_emitted_to: BTreeSet::new(),
+                                            route_info: None,
+                                            route_looked_up: false,
                                         });
                                         entry.followers.insert(weave_id.clone());
                                         let had = entry.last_snapshot.is_some();
@@ -2397,6 +2631,11 @@ fn axiom_flight_poll_once(env: &mut Environment) -> StepResult {
                 .build()
                 .map_err(|e| format!("http client error: {e}"))?;
             let mut snap: Option<FlightSnapshot> = None;
+            let route_info = fetch_adsbdb_route(
+                &client,
+                Some(nf.flight_icao.as_deref().unwrap_or(&nf.flight_iata)),
+            )
+            .await;
             if let Some(ref key) = api_key {
                 if let Ok(Some(s)) = fetch_airlabs_flight(&client, key, &nf).await {
                     snap = Some(s);
@@ -2409,6 +2648,20 @@ fn axiom_flight_poll_once(env: &mut Environment) -> StepResult {
                 .or(nf.flight_icao.as_deref());
             if let Some(obs) = fetch_free_adsb(&client, hex_ref, icao_ref).await {
                 snap = Some(merge_adsb_into_snapshot(snap.as_ref(), &nf, &obs));
+            }
+            if snap.is_none() && route_info.is_some() {
+                snap = Some(FlightSnapshot {
+                    flight_iata: nf.flight_iata.clone(),
+                    flight_icao: nf.flight_icao.clone(),
+                    flight_date: nf.flight_date.clone(),
+                    status: "waiting".to_string(),
+                    source: "adsbdb+adsb.lol".to_string(),
+                    fetched_at_ms: now_epoch_ms(),
+                    ..Default::default()
+                });
+            }
+            if let Some(ref mut s) = snap {
+                enrich_snapshot_with_route_and_eta(s, route_info.as_ref());
             }
             Ok::<Option<(NormalizedFlight, FlightSnapshot)>, String>(snap.map(|s| (nf, s)))
         })
@@ -2591,5 +2844,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_airlabs_poll_secs(Some(&near_arr), now, true, 0.2), 300);
+    }
+
+    #[test]
+    fn adsbdb_route_parsing_and_haversine_live_eta() {
+        let sample: serde_json::Value = serde_json::json!({
+            "response": {
+                "flightroute": {
+                    "callsign": "DAL104",
+                    "callsign_iata": "DL104",
+                    "airline": { "name": "Delta Air Lines", "iata": "DL", "icao": "DAL" },
+                    "origin": { "iata_code": "GRU", "municipality": "São Paulo", "latitude": -23.43194, "longitude": -46.46778 },
+                    "destination": { "iata_code": "ATL", "municipality": "Atlanta", "latitude": 33.6367, "longitude": -84.4281 }
+                }
+            }
+        });
+        let route = parse_adsbdb_route(&sample).expect("parse adsbdb route");
+        assert_eq!(route.airline_name.as_deref(), Some("Delta Air Lines"));
+        assert_eq!(route.dep_iata.as_deref(), Some("GRU"));
+        assert_eq!(route.arr_iata.as_deref(), Some("ATL"));
+
+        // Mid-flight near Bogota (~halfway GRU -> ATL) at 460 kt
+        let mut snap = FlightSnapshot {
+            flight_iata: "DL104".to_string(),
+            flight_icao: Some("DAL104".to_string()),
+            flight_date: "2026-12-31".to_string(),
+            status: "en-route".to_string(),
+            lat: Some(5.0),
+            lon: Some(-66.0),
+            altitude_ft: Some(36000),
+            ground_speed_kt: Some(460),
+            source: "adsb.lol".to_string(),
+            fetched_at_ms: 1_800_000_000_000,
+            ..Default::default()
+        };
+        enrich_snapshot_with_route_and_eta(&mut snap, Some(&route));
+        assert_eq!(snap.route_display(), "GRU → ATL");
+        let rem = snap.remaining_nm.expect("remaining_nm");
+        assert!((1800..=2200).contains(&rem), "unexpected remaining_nm: {rem}");
+        let pct = snap.progress_pct.expect("progress_pct");
+        assert!((40..=60).contains(&pct), "unexpected progress_pct: {pct}");
+        let eta = snap.arr_estimated.as_deref().unwrap_or("");
+        assert!(eta.contains("UTC") && eta.contains("~4h"), "unexpected calculated ETA: {eta}");
     }
 }

@@ -443,7 +443,7 @@ All publisher streams use `[batch-size 256] [skip-unchanged ✅]`, so re-running
 - **Data sources (zero credit card required)**:
   - **AirLabs Free Tier (`AIRLABS_API_KEY`)**: optional free key (`1,000 req/mo`, no credit card) providing departure/arrival gates, terminals, baggage claim, scheduled vs. estimated times, delays, status, and aircraft Mode-S `hex`.
   - **Hard local monthly quota cap (`FLIGHT_AIRLABS_MONTHLY_CAP`, default `900`)**: persisted in `state-path` (`flights_state.json`) across restarts, auto-resetting each UTC month and slowing polling automatically at `>= 80%` usage.
-  - **Free keyless ADS-B (`adsb.lol` primary + OpenSky fallback)**: tracks live airborne flights (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `vertical_rate_fpm`, `on_ground?`) at zero API quota during cruise—and works out of the box even when `AIRLABS_API_KEY` is unset!
+  - **Free keyless ADS-B (`adsb.lol` primary + OpenSky fallback) + `adsbdb.com` route metadata**: works out of the box with zero API key—immediately resolves airline and origin/destination airports (`GRU → ATL`) for an instant materialized card, tracks live airborne telemetry (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `vertical_rate_fpm`, `on_ground?`) at zero quota during cruise, and calculates live Haversine remaining distance, `%` progress, and ETA!
 - **Per-flight streams & map `Location` sub-stream**:
   - `flights:catalog`: public catalog of `FlightCatalogEntry` records mapping `(flight_iata, flight_date)` to both stream capabilities.
   - `flight:<CODE>:<YYYY-MM-DD>`: public status stream storing materialized `FlightState` snapshots, diffed `FlightEvent` transitions, and a `has_track` edge pointing to the track sub-stream.
