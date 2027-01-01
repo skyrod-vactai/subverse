@@ -45,7 +45,7 @@
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
 | `ui_model.rs` | Platform-neutral `UiNode` / `UiKind` (incl. `Map` / `UiMapMarker` / `UiMapTrack` / `MapViewportQuery` / `MapRenderedTile`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, `PeerMeshStatus`, and snapshot types exported over UniFFI |
 | `mapper.rs` | Maps `kcats` `Item`s and weave records (incl. `[type Map]`, `FlightStatus` tracks, and synthesized place `Document`s) into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
-| `maps.rs` | Web Mercator (`EPSG:3857`) & `Δz = 2` QuadKey spatial stream tree geometry (`maps:root` + `maps:q:<prefix>`), auto-fit camera bounds, and lazy client-side `MapTileManager` (ancestor UV upscale fallback + 24-cell MRU ref-counted `stream-follow`) |
+| `maps.rs` | Web Mercator (`EPSG:3857`) & `Δz = 2` QuadKey spatial stream tree geometry (`maps:root` + `maps:q:<prefix>`), auto-fit camera bounds, and lazy client-side `MapTileManager` (ancestor UV upscale fallback + 48-cell pipelined MRU ref-counted `stream-follow` & concurrent blob sync) |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
 | `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`here`/`focus`/`unfocus`/`scope`/`scope-mode`/`send`/`output-stream`), pure-`functional` `[suggest]` booster |
 | `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |

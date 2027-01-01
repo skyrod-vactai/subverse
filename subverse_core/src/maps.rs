@@ -309,8 +309,9 @@ pub fn auto_fit_bounds_camera(
 // Client-Side Lazy QuadKey Viewport Tile Resolver (`MapTileManager`)
 // ---------------------------------------------------------------------------
 
-const MAX_ACTIVE_CELLS_PER_MAP: usize = 24;
+const MAX_ACTIVE_CELLS_PER_MAP: usize = 48;
 const MAX_CACHED_PNG_TILES: usize = 256;
+const MAX_PARALLEL_TILE_BLOB_SYNCS: usize = 6;
 
 #[derive(Default)]
 struct ViewportCellSubscriptions {
@@ -731,21 +732,30 @@ impl MapTileManager {
                             leaf_prefixes.push(pfx);
                         }
                     }
-                    for leaf in leaf_prefixes {
-                        for anc in cell_ancestor_prefixes(&leaf) {
+                    // Pipeline the full visible QuadKey ancestor spine (`"" -> q2 -> ... -> leaf`)
+                    // sorted shallow-to-deep so:
+                    //   1. Bridge `map-resolve-demand` unlocks deep street-level cells in 1 RTT
+                    //      and fetches the deepest target cells first.
+                    //   2. `vp.mru_cells` places deepest `leaf` cells at the most-recently-used tail.
+                    let mut candidate_cells: Vec<(usize, String, String, Item)> = Vec::new();
+                    for leaf in &leaf_prefixes {
+                        for anc in cell_ancestor_prefixes(leaf) {
                             let Ok((sid, cap_item)) = derive_map_cell_stream_cap_item(pub_r, &anc)
                             else {
                                 break;
                             };
-                            if seen_desired.insert(sid.clone()) {
-                                desired_cells.push((sid.clone(), anc.clone(), cap_item));
-                            }
-                            // Top-down progressive gate: wait for parent cell head (`tree_size > 0`)
-                            // before demanding deeper child QuadKeys on a cold Bridge.
-                            if local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0 {
-                                break;
+                            let is_unsynced = local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0;
+                            let is_near_leaf = anc.len() + 2 >= leaf.len();
+                            if (is_unsynced || is_near_leaf || anc.is_empty())
+                                && seen_desired.insert(sid.clone())
+                            {
+                                candidate_cells.push((anc.len(), anc, sid, cap_item));
                             }
                         }
+                    }
+                    candidate_cells.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, anc, sid, cap_item) in candidate_cells {
+                        desired_cells.push((sid, anc, cap_item));
                     }
                 }
             }
@@ -849,7 +859,8 @@ impl MapTileManager {
             }
         }
 
-        // Background download any visible tile CAS blobs whose metadata row arrived before `.blob` chunks.
+        // Background download visible tile CAS blobs in parallel (`<= 6` concurrent transfers)
+        // so one slow/missing tile never head-of-line blocks the rest of the viewport.
         if !blobs_to_fetch.is_empty() {
             let (peer_assoc, weak_opt, fg_wid) = {
                 let sg = node.inner.lock().unwrap();
@@ -860,29 +871,36 @@ impl MapTileManager {
                 )
             };
             let db_path = node.db_path.clone();
-            TOKIO_RT.spawn(async move {
-                for (mr, blob_item) in blobs_to_fetch {
-                    let peer_c = peer_assoc.clone();
-                    let _ = kcats_db::with_scoped_db_path(
-                        db_path.clone(),
-                        kcats_p2p::blob_sync(peer_c, blob_item).into_future(),
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TILE_BLOB_SYNCS));
+            for (mr, blob_item) in blobs_to_fetch {
+                let sem_c = sem.clone();
+                let peer_c = peer_assoc.clone();
+                let db_c = db_path.clone();
+                let weak_c = weak_opt.clone();
+                let fg_c = fg_wid.clone();
+                TOKIO_RT.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        kcats_db::with_scoped_db_path(
+                            db_c,
+                            kcats_p2p::blob_sync(peer_c, blob_item).into_future(),
+                        ),
                     )
                     .await;
-                    if let Some(ref weak) = weak_opt {
+                    if let Some(ref weak) = weak_c {
                         if let Some(node_live) = weak.upgrade() {
                             if let Ok(mut mg) = node_live.map_tiles.inner.lock() {
                                 mg.inflight_blobs.remove(&mr);
                             }
-                            let wid = fg_wid
-                                .clone()
-                                .unwrap_or_else(|| "map_tiles".to_string());
+                            let wid = fg_c.unwrap_or_else(|| "map_tiles".to_string());
                             node_live
                                 .host
                                 .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
                         }
                     }
-                }
-            });
+                });
+            }
         }
 
         rendered

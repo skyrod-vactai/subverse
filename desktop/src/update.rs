@@ -31,6 +31,9 @@ impl SubverseDesktop {
         self.refresh_draft_help();
         self.history = self.node.command_history();
         self.refresh_doc_composer_preview();
+        if self.has_visible_map() {
+            crate::map_widget::arm_map_convergence();
+        }
     }
 
     pub(crate) fn refresh_draft_help(&mut self) {
@@ -174,6 +177,9 @@ impl SubverseDesktop {
                     self.weave_feed_unread_below += next_len.saturating_sub(prev_len).max(1);
                 }
             }
+        }
+        if self.has_visible_map() {
+            crate::map_widget::arm_map_convergence();
         }
     }
 
@@ -501,6 +507,16 @@ impl SubverseDesktop {
             subs.push(
                 iced::time::every(std::time::Duration::from_secs(2))
                     .map(|_| Message::PollMeshDrawer),
+            );
+        }
+        let map_converging = crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+            && self.has_visible_map();
+        if map_converging {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(1200))
+                    .map(|_| Message::MapConvergenceTick),
             );
         }
         Subscription::batch(subs)
@@ -1402,6 +1418,20 @@ impl SubverseDesktop {
                 self.saved_relays = self.node.saved_relays();
             }
 
+            Message::MapConvergenceTick => {
+                if !crate::map_widget::DESKTOP_MAP_SAW_BLURRY_IN_VIEW
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let prev = crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
+                        .store(prev.saturating_sub(1), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
             Message::RefreshMesh => {
                 self.mesh = self.node.peer_mesh_status();
                 self.saved_relays = self.node.saved_relays();
@@ -1862,6 +1892,7 @@ impl SubverseDesktop {
                         entry.zoom = zoom;
                         entry.width_px = width_px;
                         entry.height_px = height_px;
+                        crate::map_widget::arm_map_convergence();
                     }
                     crate::map_widget::MapUiAction::SelectMarker { map_id, marker_id } => {
                         if let Some(entry) = self.map_states.get_mut(&map_id) {
@@ -3825,6 +3856,16 @@ impl SubverseDesktop {
             }
         }
         None
+    }
+
+    pub(crate) fn has_visible_map(&self) -> bool {
+        let tree_has_map = |t: &UiTree| {
+            t.nodes.iter().any(|n| matches!(n.kind, UiKind::Map { .. }))
+        };
+        if self.inspected_tree.as_ref().is_some_and(tree_has_map) {
+            return true;
+        }
+        self.weave_items.iter().any(|wi| tree_has_map(&wi.content))
     }
 
 }

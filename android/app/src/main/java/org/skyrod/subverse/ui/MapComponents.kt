@@ -540,6 +540,32 @@ private fun InteractiveMapViewport(
         tiles = fetched
     }
 
+    // Stationary sharpness convergence: while the viewport has missing or ancestor-upscaled
+    // blurry tiles (`sourceZ < targetZoomInt`), automatically re-poll every 1.2s (up to 25 ticks)
+    // so newly materialized QuadKey substreams & CAS tile blobs snap to full resolution without
+    // requiring the user to wiggle the map. Stops completely once sharp (0% idle CPU/battery).
+    val targetZoomInt = zoom.roundToInt().coerceIn(0, 18)
+    val needsSharpTiles = remember(tiles, targetZoomInt) {
+        tiles.isEmpty() || tiles.any { it.sourceZ.toInt() < targetZoomInt }
+    }
+    var sharpnessRetry by remember(map.mapId, centerLat, centerLon, targetZoomInt) {
+        mutableIntStateOf(0)
+    }
+    LaunchedEffect(
+        map.mapId,
+        centerLat,
+        centerLon,
+        targetZoomInt,
+        needsSharpTiles,
+        sharpnessRetry
+    ) {
+        if (needsSharpTiles && sharpnessRetry < 25) {
+            delay(1_200L)
+            sharpnessRetry++
+            meshTick++
+        }
+    }
+
     val selectedMarker = remember(map.markers, selectedMarkerId) {
         map.markers.firstOrNull { it.markerId == selectedMarkerId }
     }

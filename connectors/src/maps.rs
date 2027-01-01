@@ -12,8 +12,9 @@ use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::channel::Handoff;
 use kcats::types::container::List;
 use kcats::types::{Item, StepResult};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subverse_core::maps::{
     cell_child_prefixes, cell_stream_key, cell_stream_title, cell_zoom_tiers,
@@ -23,7 +24,9 @@ use subverse_core::maps::{
 pub const DEFAULT_OSM_TILE_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 pub const DEFAULT_MAP_BRIDGE_USER_AGENT: &str =
     "SubverseMapBridge/0.1 (+https://skyrod.me/subverse; P2P spatial tile cache)";
-pub const DEFAULT_OSM_MAX_RPS: f64 = 2.0;
+pub const DEFAULT_OSM_MAX_RPS: f64 = 4.0;
+pub const DEFAULT_BRIDGE_BURST_TILES: f64 = 20.0;
+pub const DEFAULT_BRIDGE_CONCURRENCY: usize = 4;
 pub const DEFAULT_BRIDGE_REVALIDATE_DAYS: u64 = 60;
 
 #[derive(Debug, Clone)]
@@ -268,31 +271,54 @@ fn parse_existing_tiles(item: &Item) -> HashMap<(u8, u32, u32), ExistingTileStat
     out
 }
 
+struct TokenBucketState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+#[derive(Clone)]
 struct TokenBucketLimiter {
-    interval: Duration,
-    next_slot: Instant,
+    refill_per_sec: f64,
+    burst: f64,
+    state: Arc<Mutex<TokenBucketState>>,
 }
 
 impl TokenBucketLimiter {
     fn new(rps: f64) -> Self {
         let clamped = if rps.is_finite() && rps > 0.0 {
-            rps.clamp(0.1, 500.0)
+            rps.clamp(0.2, 500.0)
         } else {
             DEFAULT_OSM_MAX_RPS
         };
+        let burst = DEFAULT_BRIDGE_BURST_TILES.max(clamped);
         Self {
-            interval: Duration::from_secs_f64(1.0 / clamped),
-            next_slot: Instant::now(),
+            refill_per_sec: clamped,
+            burst,
+            state: Arc::new(Mutex::new(TokenBucketState {
+                tokens: burst,
+                last_refill: Instant::now(),
+            })),
         }
     }
 
-    async fn acquire(&mut self) {
-        let now = Instant::now();
-        if self.next_slot > now {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(self.next_slot)).await;
-            self.next_slot += self.interval;
-        } else {
-            self.next_slot = now + self.interval;
+    async fn acquire(&self) {
+        let wait_dur = {
+            let mut st = self.state.lock().unwrap();
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
+            if elapsed > 0.0 {
+                st.tokens = (st.tokens + elapsed * self.refill_per_sec).min(self.burst);
+                st.last_refill = now;
+            }
+            st.tokens -= 1.0;
+            if st.tokens >= 0.0 {
+                None
+            } else {
+                Some(Duration::from_secs_f64((-st.tokens) / self.refill_per_sec))
+            }
+        };
+        if let Some(d) = wait_dur {
+            tokio::time::sleep(d).await;
         }
     }
 }
@@ -320,15 +346,22 @@ enum TileFetchOutcome {
 async fn fetch_or_revalidate_single_tile(
     client: &reqwest::Client,
     cfg: &MapBridgeConfig,
-    limiter: &mut TokenBucketLimiter,
+    limiter: &TokenBucketLimiter,
     z: u8,
     x: u32,
     y: u32,
     quadkey: &str,
     existing: Option<&ExistingTileState>,
+    warm_fetched_at: Option<i64>,
 ) -> TileFetchOutcome {
     let now = now_epoch_secs();
     let revalidate_secs = (cfg.revalidate_days as i64).saturating_mul(86_400);
+
+    if let Some(warm_ts) = warm_fetched_at {
+        if revalidate_secs <= 0 || now.saturating_sub(warm_ts) < revalidate_secs {
+            return TileFetchOutcome::CachedFresh;
+        }
+    }
 
     if let Some(ex) = existing {
         if ex.complete && (revalidate_secs <= 0 || now.saturating_sub(ex.fetched_at) < revalidate_secs)
@@ -418,6 +451,88 @@ async fn fetch_or_revalidate_single_tile(
     }
 }
 
+struct QueuedCellFetch {
+    prefix: String,
+    existing_map: HashMap<(u8, u32, u32), ExistingTileState>,
+    seq: u64,
+    queued_at: Instant,
+}
+
+fn ingest_bridge_cmd(
+    pending_queue: &mut Vec<QueuedCellFetch>,
+    seq_counter: &mut u64,
+    cmd_item: Item,
+) -> bool {
+    if !axiom::is_truthy(&cmd_item) {
+        return false;
+    }
+    let Some(entries) = extract_assoc_entries(&cmd_item) else {
+        return true;
+    };
+    let kind = entries
+        .get("kind")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    if kind == "stop" {
+        return false;
+    }
+    if kind != "fetch_cell" {
+        return true;
+    }
+    let prefix = entries
+        .get("prefix")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !is_valid_cell_prefix(&prefix) {
+        return true;
+    }
+    let existing_map = entries
+        .get("existing")
+        .map(parse_existing_tiles)
+        .unwrap_or_default();
+
+    *seq_counter = seq_counter.saturating_add(1);
+    let seq = *seq_counter;
+    let now = Instant::now();
+
+    if let Some(existing_q) = pending_queue.iter_mut().find(|q| q.prefix == prefix) {
+        existing_q.seq = seq;
+        existing_q.queued_at = now;
+        for (k, v) in existing_map {
+            existing_q.existing_map.insert(k, v);
+        }
+    } else {
+        pending_queue.push(QueuedCellFetch {
+            prefix,
+            existing_map,
+            seq,
+            queued_at: now,
+        });
+    }
+    true
+}
+
+fn pop_highest_priority_cell(pending_queue: &mut Vec<QueuedCellFetch>) -> Option<QueuedCellFetch> {
+    if pending_queue.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    // Prioritize cells demanded within the active zoom gesture (< 6s), deepest zoom first (`prefix.len()`),
+    // then most-recently demanded (`seq` LIFO), so zooming into street level never blocks behind
+    // stale continent-level cells from earlier pan/zoom frames.
+    let best_idx = pending_queue
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, q)| {
+            let is_active_gesture = now.saturating_duration_since(q.queued_at) < Duration::from_secs(6);
+            (is_active_gesture, q.prefix.len(), q.seq)
+        })
+        .map(|(idx, _)| idx)?;
+    Some(pending_queue.swap_remove(best_idx))
+}
+
 pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<Item>) {
     let (cmd_sink, cmd_rx) = Handoff::<Item>::unbounded_sink();
     let (event_tx, event_rx_pipe) = make_bounded_handoff(256);
@@ -439,42 +554,32 @@ pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<
                 else {
                     return;
                 };
-                let mut limiter = TokenBucketLimiter::new(cfg.rps);
-                let mut inflight: HashSet<String> = HashSet::new();
+                let limiter = TokenBucketLimiter::new(cfg.rps);
+                let cfg_arc = Arc::new(cfg);
+                let mut pending_queue: Vec<QueuedCellFetch> = Vec::new();
+                let mut seq_counter: u64 = 0;
+                let mut warm_tiles: HashMap<(u8, u32, u32), i64> = HashMap::new();
 
-                while let Ok(cmd_item) = cmd_rx.recv_async().await {
-                    if !axiom::is_truthy(&cmd_item) {
-                        break;
+                loop {
+                    if pending_queue.is_empty() {
+                        let Ok(first_cmd) = cmd_rx.recv_async().await else {
+                            break;
+                        };
+                        if !ingest_bridge_cmd(&mut pending_queue, &mut seq_counter, first_cmd) {
+                            break;
+                        }
                     }
-                    let Some(entries) = extract_assoc_entries(&cmd_item) else {
+                    while let Ok(more_cmd) = cmd_rx.try_recv() {
+                        if !ingest_bridge_cmd(&mut pending_queue, &mut seq_counter, more_cmd) {
+                            return;
+                        }
+                    }
+
+                    let Some(job) = pop_highest_priority_cell(&mut pending_queue) else {
                         continue;
                     };
-                    let kind = entries
-                        .get("kind")
-                        .and_then(item_as_str)
-                        .unwrap_or_default();
-                    if kind == "stop" {
-                        break;
-                    }
-                    if kind != "fetch_cell" {
-                        continue;
-                    }
-                    let prefix = entries
-                        .get("prefix")
-                        .and_then(item_as_str)
-                        .unwrap_or_default();
-                    let prefix = prefix.trim().to_string();
-                    if !is_valid_cell_prefix(&prefix) {
-                        continue;
-                    }
-                    if !inflight.insert(prefix.clone()) {
-                        continue;
-                    }
-
-                    let existing_map = entries
-                        .get("existing")
-                        .map(parse_existing_tiles)
-                        .unwrap_or_default();
+                    let prefix = job.prefix;
+                    let existing_map = Arc::new(job.existing_map);
 
                     if let Some(tiers) = cell_zoom_tiers(&prefix) {
                         let num_tiers = tiers.len();
@@ -483,57 +588,86 @@ pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<
                             let mut fetched_items: Vec<Item> = Vec::new();
                             let mut revalidated_items: Vec<Item> = Vec::new();
 
-                            for (z, x, y, qk) in tier_tiles {
-                                match fetch_or_revalidate_single_tile(
-                                    &client,
-                                    &cfg,
-                                    &mut limiter,
-                                    z,
-                                    x,
-                                    y,
-                                    &qk,
-                                    existing_map.get(&(z, x, y)),
-                                )
-                                .await
+                            for chunk in tier_tiles.chunks(DEFAULT_BRIDGE_CONCURRENCY) {
+                                let mut join_set = tokio::task::JoinSet::new();
+                                for &(z, x, y, ref qk) in chunk {
+                                    let client_c = client.clone();
+                                    let cfg_c = cfg_arc.clone();
+                                    let lim_c = limiter.clone();
+                                    let ex_c = existing_map.clone();
+                                    let qk_c = qk.clone();
+                                    let warm_ts = warm_tiles.get(&(z, x, y)).copied();
+                                    join_set.spawn(async move {
+                                        let outcome = fetch_or_revalidate_single_tile(
+                                            &client_c,
+                                            &cfg_c,
+                                            &lim_c,
+                                            z,
+                                            x,
+                                            y,
+                                            &qk_c,
+                                            ex_c.get(&(z, x, y)),
+                                            warm_ts,
+                                        )
+                                        .await;
+                                        ((z, x, y), outcome)
+                                    });
+                                }
+                                while let Some(Ok(((tz, tx, ty), outcome))) =
+                                    join_set.join_next().await
                                 {
-                                    TileFetchOutcome::CachedFresh => {}
-                                    TileFetchOutcome::NotModified {
-                                        existing_node,
-                                        fetched_at,
-                                    } => {
-                                        revalidated_items.push(assoc_pairs(vec![
-                                            ("node", existing_node),
-                                            ("fetched_at", Item::Int(fetched_at)),
-                                        ]));
+                                    match outcome {
+                                        TileFetchOutcome::CachedFresh => {
+                                            let ts = existing_map
+                                                .get(&(tz, tx, ty))
+                                                .map(|e| e.fetched_at)
+                                                .filter(|&t| t > 0)
+                                                .unwrap_or_else(now_epoch_secs);
+                                            warm_tiles.entry((tz, tx, ty)).or_insert(ts);
+                                        }
+                                        TileFetchOutcome::NotModified {
+                                            existing_node,
+                                            fetched_at,
+                                        } => {
+                                            warm_tiles.insert((tz, tx, ty), fetched_at);
+                                            revalidated_items.push(assoc_pairs(vec![
+                                                ("node", existing_node),
+                                                ("fetched_at", Item::Int(fetched_at)),
+                                            ]));
+                                        }
+                                        TileFetchOutcome::Fetched {
+                                            z,
+                                            x,
+                                            y,
+                                            quadkey,
+                                            png_bytes,
+                                            mime_type,
+                                            etag,
+                                            last_modified,
+                                            fetched_at,
+                                        } => {
+                                            if warm_tiles.len() > 65_536 {
+                                                warm_tiles.clear();
+                                            }
+                                            warm_tiles.insert((z, x, y), fetched_at);
+                                            let filename = format!("tile_{z}_{x}_{y}.png");
+                                            fetched_items.push(assoc_pairs(vec![
+                                                ("id", format!("tile:{z}:{x}:{y}").fit()),
+                                                ("name", format!("Tile {z}/{x}/{y}").fit()),
+                                                ("z", Item::Int(z as i64)),
+                                                ("x", Item::Int(x as i64)),
+                                                ("y", Item::Int(y as i64)),
+                                                ("quadkey", quadkey.fit()),
+                                                ("bytes", png_bytes.fit()),
+                                                ("mime_type", mime_type.to_string().fit()),
+                                                ("filename", filename.fit()),
+                                                ("etag", etag.fit()),
+                                                ("last_modified", last_modified.fit()),
+                                                ("fetched_at", Item::Int(fetched_at)),
+                                            ]));
+                                        }
+                                        TileFetchOutcome::MissingOrFailed => {}
                                     }
-                                    TileFetchOutcome::Fetched {
-                                        z,
-                                        x,
-                                        y,
-                                        quadkey,
-                                        png_bytes,
-                                        mime_type,
-                                        etag,
-                                        last_modified,
-                                        fetched_at,
-                                    } => {
-                                        let filename = format!("tile_{z}_{x}_{y}.png");
-                                        fetched_items.push(assoc_pairs(vec![
-                                            ("id", format!("tile:{z}:{x}:{y}").fit()),
-                                            ("name", format!("Tile {z}/{x}/{y}").fit()),
-                                            ("z", Item::Int(z as i64)),
-                                            ("x", Item::Int(x as i64)),
-                                            ("y", Item::Int(y as i64)),
-                                            ("quadkey", quadkey.fit()),
-                                            ("bytes", png_bytes.fit()),
-                                            ("mime_type", mime_type.to_string().fit()),
-                                            ("filename", filename.fit()),
-                                            ("etag", etag.fit()),
-                                            ("last_modified", last_modified.fit()),
-                                            ("fetched_at", Item::Int(fetched_at)),
-                                        ]));
-                                    }
-                                    TileFetchOutcome::MissingOrFailed => {}
                                 }
                             }
 
@@ -552,10 +686,18 @@ pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<
                                     return;
                                 }
                             }
+
+                            while let Ok(more_cmd) = cmd_rx.try_recv() {
+                                if !ingest_bridge_cmd(
+                                    &mut pending_queue,
+                                    &mut seq_counter,
+                                    more_cmd,
+                                ) {
+                                    return;
+                                }
+                            }
                         }
                     }
-
-                    inflight.remove(&prefix);
                 }
             });
         })
@@ -692,6 +834,203 @@ fn axiom_map_bridge_start(env: &mut Environment) -> StepResult {
     StepResult::Done
 }
 
+pub static AXIOM_MAP_RESOLVE_DEMAND: Builtin = Builtin {
+    f: &axiom_map_resolve_demand,
+    name: "map-resolve-demand",
+};
+
+/// Pure order-independent demand resolver & pending deduplicator for `publish-map-service`:
+/// `( st stream_id -- st' [prefix1 prefix2 ...] )`
+///
+/// - If `stream_id` is not yet in `st.sids` (e.g. an out-of-order deep QuadKey child arrived
+///   ahead of its parent in a `HashMap`-ordered `GetHeads` batch), buffers `stream_id` in
+///   `st.unmatched` (bounded to 256 entries) and returns `(st' [])`.
+/// - When `stream_id` matches `st.sids`, registers its 16 child QuadKey stream IDs in `st.sids`,
+///   cascades through any buffered descendants in `st.unmatched`, filters/marks `st.pending`,
+///   and returns `(st' matched_prefixes)`.
+pub fn resolve_demanded_prefixes(
+    publisher: &str,
+    sids_map: &mut BTreeMap<String, String>,
+    unmatched: &mut Vec<String>,
+    pending_set: &mut BTreeSet<String>,
+    demanded_sid: &str,
+) -> Vec<String> {
+    let clean_sid = demanded_sid.trim();
+    if clean_sid.is_empty() {
+        return Vec::new();
+    }
+    let Some(first_pfx) = sids_map.get(clean_sid).cloned() else {
+        if !unmatched.iter().any(|u| u == clean_sid) {
+            if unmatched.len() >= 256 {
+                unmatched.remove(0);
+            }
+            unmatched.push(clean_sid.to_string());
+        }
+        return Vec::new();
+    };
+
+    let mut queue: VecDeque<String> = VecDeque::from([first_pfx]);
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut to_fetch: Vec<String> = Vec::new();
+
+    while let Some(pfx) = queue.pop_front() {
+        if !visited.insert(pfx.clone()) {
+            continue;
+        }
+        if let Ok((own_sid, _)) = derive_map_cell_stream_cap_item(publisher, &pfx) {
+            sids_map.insert(own_sid, pfx.clone());
+        }
+        for (child_pfx, _, _) in cell_child_prefixes(&pfx) {
+            if let Ok((child_sid, _)) = derive_map_cell_stream_cap_item(publisher, &child_pfx) {
+                sids_map.insert(child_sid, child_pfx);
+            }
+        }
+        if pending_set.insert(pfx.clone()) {
+            to_fetch.push(pfx);
+        }
+        let mut newly_unlocked: Vec<String> = Vec::new();
+        unmatched.retain(|u_sid| {
+            if let Some(unlocked_pfx) = sids_map.get(u_sid) {
+                newly_unlocked.push(unlocked_pfx.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for upfx in newly_unlocked {
+            queue.push_back(upfx);
+        }
+    }
+
+    to_fetch
+}
+
+fn axiom_map_resolve_demand(env: &mut Environment) -> StepResult {
+    let Some(sid_item) = env.stack.pop_front() else {
+        axiom_record_err(
+            env,
+            "map-resolve-demand",
+            Vec::new(),
+            "map-resolve-demand expects (st stream-id) on stack.",
+        );
+        return StepResult::Done;
+    };
+    let Some(st_item) = env.stack.pop_front() else {
+        axiom_record_err(
+            env,
+            "map-resolve-demand",
+            vec![sid_item],
+            "map-resolve-demand expects (st stream-id) on stack.",
+        );
+        return StepResult::Done;
+    };
+    let Some(demanded_sid) = item_as_str(&sid_item) else {
+        axiom_record_err(
+            env,
+            "map-resolve-demand",
+            vec![st_item, sid_item],
+            "map-resolve-demand expects stream-id to be a string.",
+        );
+        return StepResult::Done;
+    };
+    let Item::Assoc(st_assoc) = &st_item else {
+        let Some(entries) = extract_assoc_entries(&st_item) else {
+            axiom_record_err(
+                env,
+                "map-resolve-demand",
+                vec![st_item, sid_item],
+                "map-resolve-demand expects st to be an association.",
+            );
+            return StepResult::Done;
+        };
+        let rebuilt = assoc::Association::derive_iter(
+            entries
+                .into_iter()
+                .map(|(k, v)| (key_item_from_str(&k), v)),
+        );
+        env.stack.push_front(rebuilt.fit());
+        env.stack.push_front(sid_item);
+        return axiom_map_resolve_demand(env);
+    };
+
+    let st_entries = extract_assoc_entries(&st_item).unwrap_or_default();
+    let publisher = st_entries
+        .get("my_root")
+        .or_else(|| st_entries.get("publisher"))
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    if publisher.trim().is_empty() {
+        env.stack.push_front(st_item);
+        env.stack.push_front(List::default().fit());
+        return StepResult::Done;
+    }
+
+    let mut sids_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(sids_item) = st_entries.get("sids") {
+        if let Some(se) = extract_assoc_entries(sids_item) {
+            for (k, v) in se {
+                if let Some(pfx) = item_as_str(&v) {
+                    sids_map.insert(k, pfx);
+                }
+            }
+        }
+    }
+
+    let mut unmatched: Vec<String> = Vec::new();
+    if let Some(Item::List(ulist)) = st_entries.get("unmatched") {
+        for elem in ulist.iter() {
+            if let Some(s) = item_as_str(elem) {
+                unmatched.push(s);
+            }
+        }
+    }
+
+    let mut pending_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(p_item) = st_entries.get("pending") {
+        if let Some(pe) = extract_assoc_entries(p_item) {
+            for (k, v) in pe {
+                if axiom::is_truthy(&v) {
+                    pending_set.insert(k);
+                }
+            }
+        }
+    }
+
+    let to_fetch = resolve_demanded_prefixes(
+        &publisher,
+        &mut sids_map,
+        &mut unmatched,
+        &mut pending_set,
+        &demanded_sid,
+    );
+
+    let new_sids = assoc::Association::derive_iter(
+        sids_map
+            .into_iter()
+            .map(|(k, v)| (assoc::KeyItem::String(k), v.fit())),
+    )
+    .fit();
+    let new_unmatched =
+        List::derive_iter(unmatched.into_iter().map(|s| -> Item { s.fit() })).fit();
+    let new_pending = assoc::Association::derive_iter(
+        pending_set
+            .into_iter()
+            .map(|k| (assoc::KeyItem::String(k), true.fit())),
+    )
+    .fit();
+
+    let mut updated_st = (**st_assoc).clone();
+    updated_st.insert(key_item_from_str("sids"), new_sids);
+    updated_st.insert(key_item_from_str("unmatched"), new_unmatched);
+    updated_st.insert(key_item_from_str("pending"), new_pending);
+
+    let out_prefixes =
+        List::derive_iter(to_fetch.into_iter().map(|p| -> Item { p.fit() })).fit();
+    env.stack.push_front(updated_st.fit());
+    env.stack.push_front(out_prefixes);
+    StepResult::Done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +1069,65 @@ mod tests {
         let miss = read_mbtiles_tile(&mb_path, 2, 3, 2).unwrap();
         assert!(miss.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_order_demand_cascade_and_deepest_first_priority_queue() {
+        let publisher = "2Xdnj8ewQJJiLWe3HzaIitemdAk9t9vTiKJOVC8RPAg";
+        let mut sids_map = BTreeMap::new();
+        for (child_pfx, _, _) in cell_child_prefixes("") {
+            let (csid, _) = derive_map_cell_stream_cap_item(publisher, &child_pfx).unwrap();
+            sids_map.insert(csid, child_pfx);
+        }
+        let mut unmatched = Vec::new();
+        let mut pending = BTreeSet::new();
+
+        let (sid_q2, _) = derive_map_cell_stream_cap_item(publisher, "03").unwrap();
+        let (sid_q4, _) = derive_map_cell_stream_cap_item(publisher, "0320").unwrap();
+        let (sid_q6, _) = derive_map_cell_stream_cap_item(publisher, "032010").unwrap();
+        let (sid_q8, _) = derive_map_cell_stream_cap_item(publisher, "03201003").unwrap();
+
+        // Simulate random HashMap arrival order: q8, q4, q6 arrive BEFORE q2!
+        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q8).is_empty());
+        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q4).is_empty());
+        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q6).is_empty());
+        assert_eq!(unmatched.len(), 3);
+
+        // Now q2 ("03") arrives -> cascades the entire chain ["03", "0320", "032010", "03201003"]!
+        let unlocked = resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q2);
+        assert_eq!(unlocked, vec!["03", "0320", "032010", "03201003"]);
+        assert!(unmatched.is_empty());
+
+        // Duplicate demands while still pending return empty (zero queue flooding)
+        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q8).is_empty());
+
+        // Priority queue pops deepest active zoom cell ("03201003") ahead of wide continent cells ("00", "01", "03")
+        let mut pq = Vec::new();
+        let mut seq = 0u64;
+        for pfx in ["00", "01", "10", "03", "0320", "032010", "03201003"] {
+            let cmd = assoc_pairs(vec![
+                ("kind", "fetch_cell".to_string().fit()),
+                ("prefix", pfx.to_string().fit()),
+            ]);
+            assert!(ingest_bridge_cmd(&mut pq, &mut seq, cmd));
+        }
+        // Re-ingesting duplicate "03" updates seq in-place without growing queue length
+        assert_eq!(pq.len(), 7);
+        let dup_cmd = assoc_pairs(vec![
+            ("kind", "fetch_cell".to_string().fit()),
+            ("prefix", "03".to_string().fit()),
+        ]);
+        assert!(ingest_bridge_cmd(&mut pq, &mut seq, dup_cmd));
+        assert_eq!(pq.len(), 7);
+
+        let first_popped = pop_highest_priority_cell(&mut pq).unwrap();
+        assert_eq!(first_popped.prefix, "03201003");
+        let second_popped = pop_highest_priority_cell(&mut pq).unwrap();
+        assert_eq!(second_popped.prefix, "032010");
+        let third_popped = pop_highest_priority_cell(&mut pq).unwrap();
+        assert_eq!(third_popped.prefix, "0320");
+        // Among the z=3..4 cells, the most recently re-demanded "03" (Washington) beats "00"/"01"/"10"!
+        let fourth_popped = pop_highest_priority_cell(&mut pq).unwrap();
+        assert_eq!(fourth_popped.prefix, "03");
     }
 }

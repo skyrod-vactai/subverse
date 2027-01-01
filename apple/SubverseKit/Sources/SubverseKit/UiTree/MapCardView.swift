@@ -125,6 +125,7 @@ struct MapCardView: View {
     @State private var viewportSize: CGSize = CGSize(width: 560, height: 300)
     @State private var renderedTiles: [MapRenderedTile] = []
     @State private var isExpandedSheet: Bool = false
+    @State private var convergenceTick: Int = 0
 
     init(
         mapId: String,
@@ -244,7 +245,12 @@ struct MapCardView: View {
     }
 
     private var refreshToken: String {
-        "\(mapId):\(centerLat):\(centerLon):\(zoom):\(Int(viewportSize.width)):\(Int(viewportSize.height)):\(callbacks.mapRevision)"
+        "\(mapId):\(centerLat):\(centerLon):\(zoom):\(Int(viewportSize.width)):\(Int(viewportSize.height)):\(callbacks.mapRevision):\(convergenceTick)"
+    }
+
+    private var needsSharpTiles: Bool {
+        let tz = min(max(Int(zoom.rounded()), 0), 18)
+        return renderedTiles.isEmpty || renderedTiles.contains { Int($0.sourceZ) < tz }
     }
 
     @ViewBuilder
@@ -377,6 +383,14 @@ struct MapCardView: View {
                 }.value
                 if !Task.isCancelled {
                     renderedTiles = tiles
+                }
+            }
+            .task(id: "\(mapId):\(centerLat):\(centerLon):\(Int(zoom.rounded())):\(needsSharpTiles)") {
+                guard needsSharpTiles else { return }
+                for _ in 0..<25 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if Task.isCancelled || !needsSharpTiles { return }
+                    convergenceTick &+= 1
                 }
             }
         }

@@ -13,9 +13,10 @@ pub use gutenberg::{
     open_gutenberg_records_pipe, parse_gutenberg_config, GutenbergConfig, AXIOM_GUTENBERG_RECORDS,
 };
 pub use maps::{
-    format_tile_url, parse_map_bridge_config, read_mbtiles_tile, spawn_map_bridge_worker,
-    MapBridgeConfig, AXIOM_MAP_BRIDGE_START, AXIOM_MAP_CELL_META, DEFAULT_BRIDGE_REVALIDATE_DAYS,
-    DEFAULT_MAP_BRIDGE_USER_AGENT, DEFAULT_OSM_MAX_RPS, DEFAULT_OSM_TILE_URL,
+    format_tile_url, parse_map_bridge_config, read_mbtiles_tile, resolve_demanded_prefixes,
+    spawn_map_bridge_worker, MapBridgeConfig, AXIOM_MAP_BRIDGE_START, AXIOM_MAP_CELL_META,
+    AXIOM_MAP_RESOLVE_DEMAND, DEFAULT_BRIDGE_REVALIDATE_DAYS, DEFAULT_MAP_BRIDGE_USER_AGENT,
+    DEFAULT_OSM_MAX_RPS, DEFAULT_OSM_TILE_URL,
 };
 pub use wikidata::{
     open_wikidata_records_pipe, parse_wikidata_config, WikidataConfig, AXIOM_WIKIDATA_RECORDS,
@@ -50,6 +51,7 @@ pub static CONNECTORS_AXIOMS: &[(&'static str, &'static Builtin)] = &[
     ("flight-poll-once", &flights::AXIOM_FLIGHT_POLL_ONCE),
     ("map-cell-meta", &maps::AXIOM_MAP_CELL_META),
     ("map-bridge-start", &maps::AXIOM_MAP_BRIDGE_START),
+    ("map-resolve-demand", &maps::AXIOM_MAP_RESOLVE_DEMAND),
 ];
 
 /// Registers `wikidata-records`, `gutenberg-records`, and the `connectors.kcats` publishing

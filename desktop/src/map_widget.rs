@@ -13,6 +13,7 @@ use iced::widget::canvas::{self, LineCap, LineJoin, Path, Stroke};
 use iced::widget::{button, column, container, horizontal_space, image, row, stack, Canvas};
 use iced::{Alignment, Border, Color, Element, Font, Length, Pixels, Point, Rectangle, Size};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use subverse_core::maps::{
@@ -24,6 +25,19 @@ use subverse_core::ui_model::{
 };
 
 const MIN_MAP_ZOOM: f64 = 1.0;
+
+pub(crate) const MAX_MAP_CONVERGENCE_TICKS: u8 = 25;
+pub(crate) static DESKTOP_MAP_CONVERGENCE_TICKS_LEFT: AtomicU8 = AtomicU8::new(0);
+pub(crate) static DESKTOP_MAP_SAW_BLURRY_IN_VIEW: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_map_convergence() {
+    DESKTOP_MAP_CONVERGENCE_TICKS_LEFT.store(MAX_MAP_CONVERGENCE_TICKS, Ordering::Relaxed);
+    DESKTOP_MAP_SAW_BLURRY_IN_VIEW.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn begin_map_view_frame() {
+    DESKTOP_MAP_SAW_BLURRY_IN_VIEW.store(false, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone)]
 pub struct DesktopMapViewState {
@@ -648,6 +662,10 @@ pub fn render_map_card<'a>(
         tile_publisher: tile_publisher.clone(),
         tile_root_stream_id: tile_root_stream_id.clone(),
     });
+    let target_z_u8 = (zoom.round() as i32).clamp(0, MAX_MAP_ZOOM as i32) as u8;
+    if tiles.is_empty() || tiles.iter().any(|t| t.source_z < target_z_u8) {
+        DESKTOP_MAP_SAW_BLURRY_IN_VIEW.store(true, Ordering::Relaxed);
+    }
 
     // Header bar
     let mut summary_parts = Vec::new();

@@ -9,7 +9,9 @@
  [map-cell-meta [[spec [[[association spec]] [association]]]
                  [doc "Computes deterministic QuadKey cell stream metadata (stream_key, title, stream_id, stream_cap, 16 MapSubstream children, and child_sids) for [[publisher \"<root>\"] [prefix \"<quadkey>\"]]."]]]
  [map-bridge-start [[spec [[[item opts]] [association]]]
-                    [doc "Starts the background OpenStreetMap / .mbtiles tile fetcher worker (<= 2 req/s token bucket + 60-day ETag/304 conditional revalidation) and returns [[cmd <sender>] [events <receiver>]]."]]]
+                    [doc "Starts the background OpenStreetMap / .mbtiles tile fetcher worker (burst-20 token bucket + 4-way HTTP/2 + 60-day ETag/304 conditional revalidation) and returns [[cmd <sender>] [events <receiver>]]."]]]
+ [map-resolve-demand [[spec [[[string stream-id] [association st]] [list association]]]
+                      [doc "Order-independently resolves an inbound peer-demand stream-id against st.sids (cascading buffered descendants in st.unmatched and deduplicating against st.pending), returning (st' [prefixes...])."]]]
   [open-shard-stream [[spec [[[string shard] [sized opts]] [pipe]]]
                       [doc "Idempotently opens or resumes a single unencrypted batched shard stream for (opts, shard)."]
                       [definition [[[title-prefix stream-prefix] [["dataset" or] 🪄 under or pair] 🤹 •🗑️ [1️⃣ 2️⃣] #️⃣⛏️] 🪄
@@ -1092,17 +1094,15 @@
                   over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
                  👥 [ev is_final] 🔍
                  [🗑️ 👥 [meta children] 🔍
-                  [over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️]
+                  [over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                  👥 [ev prefix] 🔍 🎁 [st pending] 🔀 🔗 unassign]
                  [] ↔️
                  [st] 🔍]]]]
   [map-handle-demand
    [[spec [[[association demand-ev] [association st]] [association]]]
-    [doc "Handles an inbound GetHeads peer-demand miss by lazily materializing the matching QuadKey spatial substream if owned by this Map Tiles persona."]
-    [definition [over [sids] 🔍 🔀 [stream_id] 🔍 🎁 🔍
-                 [string?] 🛡️
-                 [🗑️ map-request-cell]
-                 [🗑️]
-                 ⚖️ ▶️]]]]
+    [doc "Handles an inbound GetHeads peer-demand miss by resolving (and cascading out-of-order descendants of) QuadKey spatial substreams owned by this Map Tiles persona."]
+    [definition [[stream_id] 🔍 map-resolve-demand
+                 [map-request-cell] 🪜 ▶️]]]]
   [map-restore-warm-cells
    [[spec [[[association st]] [association]]]
     [doc "Restores previously-materialized MapSubstream cells on Bridge restart so warm tiles are immediately shared without waiting for cold demand."]
@@ -1130,6 +1130,8 @@
                  [ 👥 [my_root] 🔍 🔀
                     [[ [pipes] 🔳 association assign
                        [sids] 🔳 association assign
+                       [unmatched] 🔳 assign
+                       [pending] 🔳 association assign
                        [running] ✅ assign
                        👥 [opts] 🔍 map-bridge-start [bridge] 🔀 assign
                        👥 [bridge cmd] 🔍 [cmd] 🔀 assign
@@ -1148,6 +1150,7 @@
                        🔀 📮 🗑️
                        ;; Restore any previously-materialized QuadKey substreams on disk & queue maps:root fetch/revalidation
                        map-restore-warm-cells
+                       [pending ""] ✅ assign
                        "" map-request-cell
                        👥 [root_cap my_root]
                        [[[type MapServiceStarted] [persona 2️⃣] [root_stream 1️⃣] [job "map-tiles-service"]] 🎒 association]

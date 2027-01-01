@@ -177,6 +177,7 @@ enum Message {
     ToggleBootstrapRelays,
     RemoveSavedRelay(String),
     PollMeshDrawer,
+    MapConvergenceTick,
     RefreshMesh,
     UiTreeAction(UiAction),
     CloseLightbox,

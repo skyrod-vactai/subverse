@@ -6,6 +6,7 @@ use iced::widget::column;
 
 impl SubverseDesktop {
     pub(crate) fn view(&self) -> Element<'_, Message> {
+        crate::map_widget::begin_map_view_frame();
         let dark = self.dark_mode;
         let p = Palette::for_theme(dark);
 
