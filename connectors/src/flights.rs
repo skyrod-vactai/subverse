@@ -609,10 +609,14 @@ pub fn diff_snapshots(prev_opt: Option<&FlightSnapshot>, next: &FlightSnapshot) 
     let code = &next.flight_iata;
     let mut changes = Vec::new();
 
-    // 1. Operational status transition
+    // 1. Operational status transition (skip internal waiting -> scheduled bootstrap transition)
     let p_status = prev.status.to_ascii_lowercase();
     let n_status = next.status.to_ascii_lowercase();
-    if !n_status.is_empty() && n_status != "unknown" && p_status != n_status {
+    if !n_status.is_empty()
+        && n_status != "unknown"
+        && p_status != n_status
+        && !(p_status == "waiting" && n_status == "scheduled")
+    {
         let summary = match n_status.as_str() {
             "boarding" => {
                 let g = format_gate_term(next.dep_terminal.as_deref(), next.dep_gate.as_deref())
@@ -2026,14 +2030,18 @@ async fn poll_watch_entry(
             }
         }
 
-        // 2. Try free ADS-B first if airborne or no AirLabs key or due for ADS-B tick
+        // 2. Try free ADS-B first if airborne, near departure, hex is known, or keyless
         let adsb_due = force_airlabs
             || now_ms.saturating_sub(watch_snap.last_adsb_poll_ms)
                 >= (cfg.adsb_poll_secs as i64) * 1000;
-        let is_airborne_or_keyless = cfg.airlabs_api_key.is_none()
-            || current
-                .as_ref()
-                .is_some_and(|s| matches!(s.status.as_str(), "en-route" | "active" | "airborne"));
+        let near_dep_or_has_hex = current.as_ref().is_some_and(|s| {
+            s.hex.is_some()
+                || matches!(s.status.as_str(), "en-route" | "active" | "airborne" | "boarding")
+                || s.dep_estimated_ts
+                    .or(s.dep_scheduled_ts)
+                    .is_some_and(|dep_ts| dep_ts - now_secs <= 45 * 60)
+        });
+        let is_airborne_or_keyless = cfg.airlabs_api_key.is_none() || near_dep_or_has_hex;
         let mut got_live_adsb = false;
         if adsb_due && is_airborne_or_keyless {
             let hex_ref = current.as_ref().and_then(|s| s.hex.as_deref());
@@ -2109,13 +2117,39 @@ async fn poll_watch_entry(
                 }
                 match fetch_airlabs_flight(client, api_key, &watch_snap.flight).await {
                     Ok(Some(mut al_snap)) => {
-                        // Preserve fresher ADS-B position if AirLabs had none
-                        if al_snap.lat.is_none() {
-                            if let Some(ref prev) = current {
+                        if let Some(ref prev) = current {
+                            // Preserve known aircraft identity & gate assignments if omitted on an intermediate poll
+                            al_snap.hex = al_snap.hex.or_else(|| prev.hex.clone());
+                            al_snap.aircraft_icao =
+                                al_snap.aircraft_icao.or_else(|| prev.aircraft_icao.clone());
+                            al_snap.reg_number =
+                                al_snap.reg_number.or_else(|| prev.reg_number.clone());
+                            al_snap.flight_icao =
+                                al_snap.flight_icao.or_else(|| prev.flight_icao.clone());
+                            al_snap.dep_terminal =
+                                al_snap.dep_terminal.or_else(|| prev.dep_terminal.clone());
+                            al_snap.dep_gate =
+                                al_snap.dep_gate.or_else(|| prev.dep_gate.clone());
+                            al_snap.arr_terminal =
+                                al_snap.arr_terminal.or_else(|| prev.arr_terminal.clone());
+                            al_snap.arr_gate =
+                                al_snap.arr_gate.or_else(|| prev.arr_gate.clone());
+                            al_snap.arr_baggage =
+                                al_snap.arr_baggage.or_else(|| prev.arr_baggage.clone());
+                            // Do not downgrade live ADS-B airborne status back to scheduled
+                            if prev.status.eq_ignore_ascii_case("en-route")
+                                && prev.altitude_ft.unwrap_or(0) > 400
+                                && al_snap.status.eq_ignore_ascii_case("scheduled")
+                            {
+                                al_snap.status = "en-route".to_string();
+                            }
+                            // Preserve fresher ADS-B position if AirLabs had none
+                            if al_snap.lat.is_none() {
                                 al_snap.lat = prev.lat;
                                 al_snap.lon = prev.lon;
                                 al_snap.altitude_ft = al_snap.altitude_ft.or(prev.altitude_ft);
-                                al_snap.ground_speed_kt = al_snap.ground_speed_kt.or(prev.ground_speed_kt);
+                                al_snap.ground_speed_kt =
+                                    al_snap.ground_speed_kt.or(prev.ground_speed_kt);
                                 al_snap.heading_deg = al_snap.heading_deg.or(prev.heading_deg);
                             }
                         }
