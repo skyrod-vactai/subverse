@@ -2639,7 +2639,7 @@ fun FileAttachmentCard(
                     }
                 } else {
                     Text(
-                        text = "Push to Stack (+) to open or save",
+                        text = "Push to Stack to open or save",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -945,6 +945,51 @@ pub fn view_mode_icon<'a, M: 'a>(
         .into()
 }
 
+struct JitteredStackIconCanvas {
+    color: Color,
+}
+
+impl<M> canvas::Program<M> for JitteredStackIconCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let bar_w = (w * 0.57).max(4.0);
+        let bar_h = (h * 0.105).max(1.5);
+        let x_starts = [0.10_f32, 0.30, 0.17, 0.33, 0.21];
+        let y_tops = [0.12_f32, 0.29, 0.46, 0.63, 0.80];
+
+        for i in 0..5 {
+            frame.fill_rectangle(
+                Point::new(w * x_starts[i], h * y_tops[i]),
+                Size::new(bar_w, bar_h),
+                self.color,
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Crisp 5-line X-jittered stack icon representing pushing an item onto the kcats Stack.
+pub fn jittered_stack_icon<'a, M: 'a>(active: bool, dark: bool) -> Element<'a, M> {
+    let p = Palette::for_theme(dark);
+    let color = if active { p.accent } else { p.text_primary };
+    Canvas::new(JitteredStackIconCanvas { color })
+        .width(Length::Fixed(15.0))
+        .height(Length::Fixed(15.0))
+        .into()
+}
+
 pub fn with_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     tip_text: impl text::IntoFragment<'a>,

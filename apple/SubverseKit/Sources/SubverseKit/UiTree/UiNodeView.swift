@@ -763,7 +763,7 @@ public struct UiNodeView: View {
                 }
             }
             if !inStackContext {
-                Text("Push to Stack (+) to open or save a copy")
+                Text("Push to Stack to open or save a copy")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else if let handle = node.itemHandle {
@@ -1146,12 +1146,22 @@ public struct UiNodeView: View {
         Button {
             callbacks.onPushHandle(handle)
         } label: {
-            Image(systemName: node.onStack ? "checkmark.circle.fill" : "plus.circle")
-                .font(.callout)
-                .foregroundStyle(node.onStack ? .green : .secondary)
+            JitteredStackIconView(highlighted: node.onStack)
+                .frame(width: 24, height: 24)
+                .background(
+                    node.onStack ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            node.onStack ? Color.accentColor : Color.secondary.opacity(0.3),
+                            lineWidth: 1
+                        )
+                )
         }
         .buttonStyle(.plain)
-        .help(node.onStack ? "Already on Stack (tap to push again)" : "Push item onto Stack")
+        .help(node.onStack ? "Already on Stack (tap to push again)" : "Push item onto Stack (ToS)")
     }
 
     private func respondsToChip(_ ref: UiItemRef) -> some View {
@@ -1378,6 +1388,35 @@ public struct BasicDocumentReaderSheet: View {
             }
         }
         .frame(minWidth: 420, minHeight: 480)
+    }
+}
+
+private struct JitteredStackIconView: View {
+    let highlighted: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let barW = w * 0.56
+            let barH = max(h * 0.095, 1.5)
+            let xStarts: [CGFloat] = [0.14, 0.30, 0.19, 0.33, 0.22]
+            let yTops: [CGFloat] = [0.18, 0.32, 0.46, 0.60, 0.74]
+            let shading: GraphicsContext.Shading = highlighted
+                ? .color(.accentColor)
+                : .color(.primary.opacity(0.78))
+
+            for idx in 0..<5 {
+                let rect = CGRect(
+                    x: w * xStarts[idx],
+                    y: h * yTops[idx],
+                    width: barW,
+                    height: barH
+                )
+                let path = Path(roundedRect: rect, cornerRadius: barH * 0.5)
+                context.fill(path, with: shading)
+            }
+        }
     }
 }
 

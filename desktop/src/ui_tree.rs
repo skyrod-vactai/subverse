@@ -1,7 +1,7 @@
 use crate::selectable_text::{selectable_rich_text, selectable_text};
 use crate::theme::{
-    card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
-    txt as text, view_mode_icon, with_tooltip, Palette, EMOJI_FONT,
+    card_box, chip_box, hue_to_color, jittered_stack_icon, message_bubble_box, primary_button,
+    subtle_button, txt as text, view_mode_icon, with_tooltip, Palette, EMOJI_FONT,
 };
 use crate::visual_hash::{copy_id_chip, visual_hash_badge, IdBadgeAction};
 use iced::font::{Style as FontStyle, Weight as FontWeight};
@@ -707,7 +707,7 @@ fn render_ui_node<'a>(
                     }
                 } else {
                     card_col = card_col.push(
-                        text("Push to Stack (+) to open or save")
+                        text("Push to Stack to open or save")
                             .size(11)
                             .color(p.text_muted),
                     );
@@ -3360,18 +3360,29 @@ fn plus_stack_button<'a>(
     sealed: bool,
     dark: bool,
 ) -> Element<'a, UiAction> {
-    let label = if sealed {
-        "✓ Sealed"
-    } else if on_stack {
-        "✓ Stack"
+    if sealed {
+        return with_tooltip(
+            button(text("✓").size(11).font(Font::MONOSPACE))
+                .padding([3, 7])
+                .style(subtle_button(dark, true, 6.0))
+                .on_press(UiAction::TapHandle(handle.to_string())),
+            "Sealed in stream",
+            dark,
+        );
+    }
+    let tip = if on_stack {
+        "On Stack (click to push again)"
     } else {
-        "+ Stack"
+        "Push onto Stack (ToS)"
     };
-    button(text(label).size(11).font(Font::MONOSPACE))
-        .padding([3, 8])
-        .style(subtle_button(dark, on_stack || sealed, 6.0))
-        .on_press(UiAction::TapHandle(handle.to_string()))
-        .into()
+    with_tooltip(
+        button(jittered_stack_icon(on_stack, dark))
+            .padding([4, 6])
+            .style(subtle_button(dark, on_stack, 6.0))
+            .on_press(UiAction::TapHandle(handle.to_string())),
+        tip,
+        dark,
+    )
 }
 
 fn metric_or_media_node(idx_opt: Option<u32>, tree: &UiTree) -> Option<&UiNode> {

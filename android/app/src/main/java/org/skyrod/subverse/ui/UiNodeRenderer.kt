@@ -30,7 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
@@ -62,7 +61,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathBuilder
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -1873,6 +1877,50 @@ internal fun scalarTextPreview(node: UiNode): String? {
     }
 }
 
+private fun PathBuilder.addRoundedHorizontalBar(x: Float, y: Float, w: Float, h: Float) {
+    val r = h * 0.5f
+    moveTo(x + r, y)
+    horizontalLineTo(x + w - r)
+    arcTo(
+        horizontalEllipseRadius = r,
+        verticalEllipseRadius = r,
+        theta = 0f,
+        isMoreThanHalf = false,
+        isPositiveArc = true,
+        x1 = x + w - r,
+        y1 = y + h
+    )
+    horizontalLineTo(x + r)
+    arcTo(
+        horizontalEllipseRadius = r,
+        verticalEllipseRadius = r,
+        theta = 0f,
+        isMoreThanHalf = false,
+        isPositiveArc = true,
+        x1 = x + r,
+        y1 = y
+    )
+    close()
+}
+
+private val JitteredStackIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "SubverseJitteredStack",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).path(fill = SolidColor(Color.Black)) {
+        val barWidth = 13.6f
+        val barHeight = 2.2f
+        val xStarts = floatArrayOf(2.4f, 7.2f, 4.0f, 8.0f, 5.0f)
+        val yTops = floatArrayOf(2.8f, 6.9f, 11.0f, 15.1f, 19.2f)
+        for (i in xStarts.indices) {
+            addRoundedHorizontalBar(xStarts[i], yTops[i], barWidth, barHeight)
+        }
+    }.build()
+}
+
 @Composable
 fun PlusStackButton(
     onStack: Boolean,
@@ -1914,9 +1962,9 @@ fun PlusStackButton(
         modifier = Modifier.size(32.dp)
     ) {
         Icon(
-            Icons.Default.Add,
-            contentDescription = "Push solo onto ToS",
-            modifier = Modifier.size(18.dp)
+            imageVector = JitteredStackIcon,
+            contentDescription = if (onStack) "On Stack (tap to push again)" else "Push onto Stack (ToS)",
+            modifier = Modifier.size(17.dp)
         )
     }
 }
