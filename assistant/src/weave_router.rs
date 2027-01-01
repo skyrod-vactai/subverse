@@ -758,48 +758,44 @@ impl WeaveRouter {
                 continue;
             }
 
-            // 3. Stage standalone Image / File attachments until text arrives
-            if matches!(item_type, "Image" | "File" | "FileAttachment") {
+            // 3. Extract text + attachments (supports standalone media, Documents, Notes, mixed Lists, and ad-hoc Assocs)
+            let (raw_text, inline_atts) = self.extract_message_parts(&canon_id, content, "", 0).await;
+
+            if !inline_atts.is_empty() && raw_text.trim().is_empty() {
                 let is_new = self
                     .seen_control_ids
                     .lock()
                     .unwrap()
                     .insert(canon_id.clone());
                 if is_new {
-                    if let Some(att) = self.extract_attachment(&canon_id, content).await {
-                        let count = {
-                            let mut map = self.staged_attachments.lock().unwrap();
-                            let list = map
-                                .entry((weave_id.to_string(), scope_str.clone()))
-                                .or_default();
-                            list.push(att);
-                            list.len()
-                        };
-                        let notice_id = format!("staged_{scope_str}");
-                        let mut notice = json!({
-                            "type": "StagingNotice",
-                            "id": notice_id,
-                            "staged_count": count,
-                            "summary": format!("📎 {count} attachment(s) staged — send your prompt to include them"),
-                            "half_life": self.step_half_life_secs,
-                            "no_branch?": true,
-                            "notify": false,
-                            "replace": true,
-                            "replace_key": notice_id,
-                        });
-                        if let Some(ref p) = part_of {
-                            notice["part_of"] = Value::String(p.clone());
-                        }
-                        let _ = self.driver.send_weave_assoc(weave_id, &notice).await;
+                    let count = {
+                        let mut map = self.staged_attachments.lock().unwrap();
+                        let list = map
+                            .entry((weave_id.to_string(), scope_str.clone()))
+                            .or_default();
+                        list.extend(inline_atts);
+                        list.len()
+                    };
+                    let notice_id = format!("staged_{scope_str}");
+                    let mut notice = json!({
+                        "type": "StagingNotice",
+                        "id": notice_id,
+                        "staged_count": count,
+                        "summary": format!("📎 {count} attachment(s) staged — send your prompt to include them"),
+                        "half_life": self.step_half_life_secs,
+                        "no_branch?": true,
+                        "notify": false,
+                        "replace": true,
+                        "replace_key": notice_id,
+                    });
+                    if let Some(ref p) = part_of {
+                        notice["part_of"] = Value::String(p.clone());
                     }
+                    let _ = self.driver.send_weave_assoc(weave_id, &notice).await;
                 }
                 continue;
             }
 
-            // 4. Extract user message / Document text
-            let Some(raw_text) = extract_user_text(item, content) else {
-                continue;
-            };
             if raw_text.trim().is_empty() {
                 continue;
             }
@@ -867,7 +863,7 @@ impl WeaveRouter {
                     return;
                 }
 
-                let staged = {
+                let mut staged = {
                     router
                         .staged_attachments
                         .lock()
@@ -882,6 +878,7 @@ impl WeaveRouter {
                         .send_weave_snippet(&wid_owned, &notice_id, "", Some("tombstone"))
                         .await;
                 }
+                staged.extend(inline_atts);
 
                 let thread_messages = router.build_thread_messages(
                     &items_snapshot,
@@ -1012,31 +1009,280 @@ impl WeaveRouter {
         history
     }
 
-    async fn extract_attachment(&self, canon_id: &str, content: &Value) -> Option<StagedAttachment> {
-        let ctype = content.get("type").and_then(Value::as_str)?.to_ascii_lowercase();
-        let filename = content
+    async fn extract_attachment(
+        &self,
+        canon_id: &str,
+        content: &Value,
+        field_label: &str,
+    ) -> Option<StagedAttachment> {
+        let ctype = content
+            .get("type")
+            .and_then(Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        let is_anon_label = matches!(
+            field_label.trim().to_ascii_lowercase().as_str(),
+            "" | "image"
+                | "images"
+                | "photo"
+                | "photos"
+                | "screenshot"
+                | "screenshots"
+                | "media"
+                | "attachment"
+                | "attachments"
+                | "file"
+                | "files"
+                | "audio"
+                | "voice"
+                | "video"
+                | "hero_image"
+        );
+        if matches!(ctype.as_str(), "person" | "contact" | "calendarevent" | "location" | "postaladdress" | "geopoint") {
+            let (mut fname, mime, bytes) = if matches!(ctype.as_str(), "person" | "contact") {
+                if let Some(vcf) = content.get("vcard").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    (format!("{canon_id}.vcf"), "text/vcard".to_string(), vcf.as_bytes().to_vec())
+                } else {
+                    (format!("{canon_id}.json"), "application/json".to_string(), serde_json::to_vec_pretty(content).ok()?)
+                }
+            } else if ctype == "calendarevent" {
+                if let Some(ics) = content.get("ics").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    (format!("{canon_id}.ics"), "text/calendar".to_string(), ics.as_bytes().to_vec())
+                } else {
+                    (format!("{canon_id}.json"), "application/json".to_string(), serde_json::to_vec_pretty(content).ok()?)
+                }
+            } else {
+                (format!("{canon_id}.json"), "application/json".to_string(), serde_json::to_vec_pretty(content).ok()?)
+            };
+            if !is_anon_label {
+                fname = format!("{}_{fname}", field_label.trim());
+            }
+            return Some(StagedAttachment {
+                filename: fname,
+                mime_type: mime,
+                bytes,
+            });
+        }
+        if !matches!(
+            ctype.as_str(),
+            "image"
+                | "photo"
+                | "audio"
+                | "voice"
+                | "voicenote"
+                | "video"
+                | "file"
+                | "fileattachment"
+                | "attachment"
+                | "storedfile"
+                | "rawfile"
+        ) {
+            return None;
+        }
+        let mut filename = content
             .get("filename")
             .or_else(|| content.get("name"))
+            .or_else(|| content.get("alt"))
+            .or_else(|| content.get("title"))
             .and_then(Value::as_str)
             .unwrap_or(canon_id)
             .to_string();
-        let default_mime = if ctype == "image" {
+        if !is_anon_label {
+            filename = format!("{}_{filename}", field_label.trim());
+        }
+        let default_mime = if matches!(ctype.as_str(), "image" | "photo") {
             "image/png"
+        } else if matches!(ctype.as_str(), "audio" | "voice" | "voicenote") {
+            "audio/flac"
+        } else if ctype == "video" {
+            "video/mp4"
         } else {
             "application/octet-stream"
         };
         let mime_type = content
             .get("mime_type")
+            .or_else(|| content.get("mime-type"))
             .and_then(Value::as_str)
             .unwrap_or(default_mime)
             .to_string();
 
-        let blob_target = content.get("blob").unwrap_or(content);
-        let bytes = self.driver.export_blob_bytes(blob_target).await.ok()?;
+        let bytes = self.driver.export_any_attachment_bytes(content).await.ok()?;
         Some(StagedAttachment {
             filename,
             mime_type,
             bytes,
+        })
+    }
+
+    fn extract_message_parts<'a>(
+        &'a self,
+        canon_id: &'a str,
+        value: &'a Value,
+        field_label: &'a str,
+        depth: u8,
+    ) -> Pin<Box<dyn Future<Output = (String, Vec<StagedAttachment>)> + Send + 'a>> {
+        Box::pin(async move {
+            if depth > 6 || value.is_null() {
+                return (String::new(), Vec::new());
+            }
+            if let Some(s) = value.as_str() {
+                let t = s.trim();
+                if t.is_empty() || matches!(t, "✅" | "🔳") {
+                    return (String::new(), Vec::new());
+                }
+                return (t.to_string(), Vec::new());
+            }
+            if let Some(unwrapped) = crate::scope_isolation::unwrap_assoc_value(value) {
+                return self
+                    .extract_message_parts(canon_id, &unwrapped, field_label, depth + 1)
+                    .await;
+            }
+            if let Some(arr) = value.as_array() {
+                let mut texts = Vec::new();
+                let mut atts = Vec::new();
+                for (idx, elem) in arr.iter().enumerate() {
+                    let sub_id = format!("{canon_id}_{idx}");
+                    let (st, sa) = self
+                        .extract_message_parts(&sub_id, elem, field_label, depth + 1)
+                        .await;
+                    if !st.is_empty() {
+                        texts.push(st);
+                    }
+                    atts.extend(sa);
+                }
+                return (texts.join("\n\n"), atts);
+            }
+            let Some(obj) = value.as_object() else {
+                return (String::new(), Vec::new());
+            };
+            if let Some(att) = self.extract_attachment(canon_id, value, field_label).await {
+                return (String::new(), vec![att]);
+            }
+            let ctype = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                ctype.as_str(),
+                "document" | "documentsummary" | "article" | "blogpost"
+            ) {
+                let mut atts = Vec::new();
+                if let Some(att_arr) = obj.get("attachments").and_then(Value::as_array) {
+                    for (idx, a_val) in att_arr.iter().enumerate() {
+                        let sub_id = format!("{canon_id}_att{idx}");
+                        let (_, sa) = self
+                            .extract_message_parts(&sub_id, a_val, "", depth + 1)
+                            .await;
+                        atts.extend(sa);
+                    }
+                }
+                let title = obj.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                let body = obj
+                    .get("body")
+                    .or_else(|| obj.get("markdown"))
+                    .or_else(|| obj.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let txt = if !title.is_empty() && !body.is_empty() {
+                    format!("# {title}\n\n{body}")
+                } else if !body.is_empty() {
+                    body.to_string()
+                } else {
+                    title.to_string()
+                };
+                return (txt, atts);
+            }
+
+            let mut prose_parts = Vec::new();
+            let mut kv_parts = Vec::new();
+            let mut atts = Vec::new();
+            for (k, v) in obj {
+                let klow = k.to_ascii_lowercase();
+                if matches!(
+                    klow.as_str(),
+                    "type"
+                        | "id"
+                        | "doc_id"
+                        | "audio_id"
+                        | "part_of"
+                        | "responds_to"
+                        | "reply_to"
+                        | "no_branch?"
+                        | "no_branch"
+                        | "branch_on_input?"
+                        | "branch_on_input"
+                        | "scope?"
+                        | "is_scope"
+                        | "replace"
+                        | "replace_key"
+                        | "half_life"
+                        | "half_life_seconds"
+                        | "notify"
+                        | "notify?"
+                        | "sent_at"
+                        | "published_at"
+                        | "timestamp"
+                        | "author"
+                        | "author_id"
+                        | "author_name"
+                        | "format"
+                        | "markdown?"
+                        | "citations"
+                        | "reading_time_mins"
+                ) {
+                    continue;
+                }
+                if let Some(s) = v.as_str() {
+                    let sv = s.trim();
+                    if sv.is_empty() || matches!(sv, "✅" | "🔳") {
+                        continue;
+                    }
+                    if matches!(
+                        klow.as_str(),
+                        "text"
+                            | "body"
+                            | "prompt"
+                            | "message"
+                            | "caption"
+                            | "note"
+                            | "comment"
+                            | "description"
+                            | "summary"
+                            | "question"
+                            | "content"
+                            | "title"
+                    ) {
+                        prose_parts.push(sv.to_string());
+                    } else {
+                        kv_parts.push(format!("{k}: {sv}"));
+                    }
+                } else if v.is_number() || v.is_boolean() {
+                    kv_parts.push(format!("{k}: {v}"));
+                } else if v.is_object() || v.is_array() {
+                    let sub_id = format!("{canon_id}_{k}");
+                    let (st, sa) = self
+                        .extract_message_parts(&sub_id, v, k.as_str(), depth + 1)
+                        .await;
+                    atts.extend(sa);
+                    if !st.is_empty() {
+                        prose_parts.push(st);
+                    }
+                }
+            }
+            if prose_parts.is_empty() && kv_parts.is_empty() {
+                return (String::new(), atts);
+            }
+            let mut sections = Vec::new();
+            if !prose_parts.is_empty() {
+                sections.push(prose_parts.join("\n\n"));
+            }
+            if !kv_parts.is_empty() {
+                sections.push(kv_parts.join("\n"));
+            }
+            (sections.join("\n\n"), atts)
         })
     }
 

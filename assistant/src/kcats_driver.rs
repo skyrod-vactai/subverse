@@ -241,6 +241,124 @@ impl KcatsDriver {
             .await
             .map_err(|e| KcatsDriverError::Io(format!("reading exported blob {path_s}: {e}")))
     }
+
+    /// Exports raw bytes from any media attachment association: CAS `blob`/`merkle_root`,
+    /// P2P `blob_stream_id` substream (`stream-sync` + `Blob` query), or inline `data`.
+    pub async fn export_any_attachment_bytes(
+        &self,
+        content: &Value,
+    ) -> Result<Vec<u8>, KcatsDriverError> {
+        if let Some(blob_val) = content.get("blob") {
+            let unwrapped = crate::scope_isolation::unwrap_assoc_value(blob_val);
+            let b_ref = unwrapped.as_ref().unwrap_or(blob_val);
+            if b_ref.is_object() {
+                return self.export_blob_bytes(b_ref).await;
+            }
+        }
+        if content
+            .get("merkle_root")
+            .or_else(|| content.get("merkle-root"))
+            .is_some()
+        {
+            return self.export_blob_bytes(content).await;
+        }
+        if let Some(sid) = content
+            .get("blob_stream_id")
+            .or_else(|| content.get("stream_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pk_opt = content
+                .get("blob_pubkey")
+                .or_else(|| content.get("pubkey"))
+                .and_then(decode_json_bytes);
+            let key_opt = content
+                .get("blob_key")
+                .or_else(|| content.get("key"))
+                .and_then(decode_json_bytes);
+            if let Some(pk) = pk_opt {
+                let mut sync_expr = format!(
+                    "[[id {}] [pubkey {}] [encrypted {}] [timeout-ms 15000] [min-tree-size 1] [share ✅]] association",
+                    kcats_str(sid),
+                    kcats_url_bytes(&pk),
+                    kcats_bool(key_opt.is_some())
+                );
+                if let Some(ref k) = key_opt {
+                    sync_expr.push_str(&format!(" [key] {} assign", kcats_url_bytes(k)));
+                }
+                let _ = self
+                    .eval_json(format!("node [peer] 🔍 {sync_expr} stream-sync"))
+                    .await;
+            }
+            for _ in 0..40 {
+                let q = format!(
+                    "[[b? Blob [[_stream {}]]]] [b?] graph-query",
+                    kcats_str(sid)
+                );
+                if let Ok(Value::Array(rows)) = self.eval_json(q).await {
+                    for row in &rows {
+                        let b_val = row.get("b?").unwrap_or(row);
+                        let u = crate::scope_isolation::unwrap_assoc_value(b_val);
+                        let b_obj = u.as_ref().unwrap_or(b_val);
+                        if let Some(data_v) = b_obj.get("data") {
+                            if let Some(bytes) = decode_json_bytes(data_v) {
+                                return Ok(bytes);
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            return Err(KcatsDriverError::Eval(format!(
+                "timed out syncing blob substream {sid}"
+            )));
+        }
+        if let Some(data_v) = content.get("data") {
+            if let Some(bytes) = decode_json_bytes(data_v) {
+                return Ok(bytes);
+            }
+        }
+        Err(KcatsDriverError::Eval(
+            "attachment carries no blob, merkle_root, blob_stream_id, or inline data".to_string(),
+        ))
+    }
+}
+
+fn kcats_url_bytes(bytes: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    format!("#b64 {}", kcats_str(&b64))
+}
+
+pub fn decode_json_bytes(val: &Value) -> Option<Vec<u8>> {
+    match val {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for el in arr {
+                let n = el.as_u64()?;
+                if n > 255 {
+                    return None;
+                }
+                out.push(n as u8);
+            }
+            Some(out)
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let raw = trimmed
+                .strip_prefix("#b64:")
+                .or_else(|| trimmed.strip_prefix("#b64 "))
+                .map(|r| r.trim().trim_matches('"'))
+                .unwrap_or(trimmed);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(raw)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(raw))
+                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(raw))
+                .ok()
+        }
+        Value::Object(map) => map.get("#b64").and_then(decode_json_bytes),
+        _ => None,
+    }
 }
 
 fn eval_on_node(
