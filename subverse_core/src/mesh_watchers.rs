@@ -2863,10 +2863,7 @@ async fn process_commit_scan(
                     .any(|r| item_references_any_stream(&r.item, &affected))
                 || matches_module;
             if matches_weave {
-                if let Some(last) = w.items.last() {
-                    let prev = preview_summary_for_weave_record(db_path, w, &last.item);
-                    w.preview_update(&prev);
-                }
+                refresh_weave_preview(db_path, w, None);
                 wids.push(wid.clone());
             }
         }

@@ -14978,3 +14978,100 @@ END:VCARD\r\n";
         drop(alice);
         let _ = std::fs::remove_file(&db_alice);
     }
+
+    #[test]
+    fn previews_and_notifications_never_leak_raw_kcats_edn() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_preview_clean_{ts}.db"));
+        let mut cache_candidates = vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../android/app/src/main/assets/kcats_cache"),
+        ];
+        if let Some(pd) = directories::ProjectDirs::from("org", "skyrod", "kcats") {
+            cache_candidates.push(pd.data_dir().join("cache"));
+        }
+        let cache_dir =
+            resolve_preferred_kcats_cache_dir(&cache_candidates).expect("kcats stdlib cache dir");
+        let _ = PlatformConfig::init(
+            db_path.clone(),
+            Cache::new(cache_dir).expect("valid kcats stdlib cache"),
+        );
+
+        let parse_one = |src: &str| -> Item {
+            let mut env = Environment::default();
+            serialize::parse_input(&mut env, src.to_string()).expect("parse kcats item");
+            let done = TOKIO_RT
+                .block_on(axiom::eval_with_limit(env, 10_000))
+                .expect("eval kcats literal");
+            done.stack.front().cloned().expect("expected ToS item")
+        };
+
+        // 1. FlightStatus card & ReplyText alert (wrapped in Message or standalone)
+        let flight_card = parse_one(
+            r#"[[type Message]
+                [author_id "flight_pub"]
+                [content [[type "FlightStatus"]
+                          [id "flight:UA123:2027-01-01"]
+                          [title "✈️ UA123 · GRU → ATL"]
+                          [description "Landed · T2 G8 · Arr 18:42"]
+                          [flight "UA123"]
+                          [notify ✅]
+                          [replace ✅]
+                          [track_stream [[type Stream] [id "s_track"]]]]]
+               ] association"#,
+        );
+        let flight_notif = message_body_for_notification(&db_path, &flight_card, None, None);
+        assert_eq!(
+            flight_notif,
+            "✈️ UA123 · GRU → ATL — Landed · T2 G8 · Arr 18:42"
+        );
+        assert!(!flight_notif.contains("[["));
+
+        let flight_alert = parse_one(
+            r#"[[type Message]
+                [content [[type "ReplyText"]
+                          [text "✈️ **UA123** departed Gate B12 (on time)"]
+                          [notify ✅]
+                          [no_branch? ✅]]]
+               ] association"#,
+        );
+        let alert_notif = message_body_for_notification(&db_path, &flight_alert, None, None);
+        assert_eq!(alert_notif, "✈️ UA123 departed Gate B12 (on time)");
+        assert!(!alert_notif.contains("ReplyText"));
+        assert!(!alert_notif.contains("[["));
+
+        // 2. Internal plumbing, modules, grants, and raw quotations never leak EDN or code
+        let module_item = parse_one(
+            r#"[[type KcatsModule] [id "mod_1"] [name "Antigravity"] [code [[foo [[definition [1 2 +]]]]]]] association"#,
+        );
+        assert!(is_silent_plumbing_item(&module_item));
+        assert!(is_non_preview_weave_item(&module_item));
+        assert_eq!(preview_summary_for_item(&db_path, &module_item), "");
+
+        let raw_prog = parse_one(r#"[1 2 + [foo] 🚜 ▶️]"#);
+        assert!(is_silent_plumbing_item(&raw_prog));
+        assert_eq!(preview_summary_for_item(&db_path, &raw_prog), "");
+
+        // 3. Ephemeral thinking/tool steps are marked non-preview so they don't clobber weave list summary
+        let ephemeral_step = parse_one(
+            r#"[[type Message]
+                [half_life 600]
+                [no_branch? ✅]
+                [notify 🔳]
+                [content "💭 Inspecting files…"]] association"#,
+        );
+        assert!(is_non_preview_weave_item(&ephemeral_step));
+
+        // 4. Generic association fallback extracts human-readable title/description without raw brackets
+        let custom_assoc = parse_one(
+            r#"[[type CustomSensorReading] [name "Kitchen Temp"] [status "21.5 °C"] [raw_payload [1 2 3]]] association"#,
+        );
+        let custom_prev = preview_summary_for_item(&db_path, &custom_assoc);
+        assert_eq!(custom_prev, "Kitchen Temp — 21.5 °C");
+        assert!(!custom_prev.contains('['));
+
+        let _ = std::fs::remove_file(&db_path);
+    }

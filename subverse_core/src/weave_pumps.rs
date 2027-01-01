@@ -26,22 +26,228 @@ pub(crate) fn extract_item_notify_override(item: &Item) -> Option<bool> {
 }
 
 pub(crate) fn is_machine_backup_status_item(item: &Item) -> bool {
-    extract_assoc_entries(item).is_some_and(|e| {
-        let direct = e
-            .get("type")
-            .and_then(item_as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("BackupStatus"));
-        let nested = e
+    is_silent_plumbing_item(item)
+}
+
+fn assoc_type_lower(entries: &BTreeMap<String, Item>) -> String {
+    entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_silent_plumbing_type(t_low: &str) -> bool {
+    matches!(
+        t_low,
+        "backupstatus"
+            | "kcatsmodule"
+            | "nodetype"
+            | "schema"
+            | "weavestreamgrant"
+            | "streammeta"
+            | "identitylinkclaim"
+            | "identityunlinkclaim"
+            | "identitylinkchallenge"
+            | "identitylinkproof"
+            | "snippet"
+            | "skip"
+            | "citationnotfound"
+            | "agycontrol"
+            | "assistantcontrol"
+            | "toolapprovalresponse"
+            | "thinking"
+    )
+}
+
+/// Returns `true` for internal protocol, control, module, or thinking-trace items that should
+/// never trigger default push notifications or clobber a weave's front-page 1-line summary.
+pub(crate) fn is_silent_plumbing_item(item: &Item) -> bool {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return match item {
+            Item::Program(_) | Item::Nothing => true,
+            Item::List(l) => {
+                l.is_empty()
+                    || l.iter()
+                        .any(|el| matches!(el, Item::Word(_) | Item::Program(_)))
+            }
+            _ => false,
+        };
+    };
+    if entries
+        .get("id")
+        .and_then(item_as_str)
+        .is_some_and(|id| id == WEAVE_INTRO_NOTE_ID)
+    {
+        return true;
+    }
+    let outer_t = assoc_type_lower(&entries);
+    if is_silent_plumbing_type(&outer_t) {
+        return true;
+    }
+    if matches!(outer_t.as_str(), "message" | "chatmessage") {
+        if let Some(ce) = entries
             .get("content")
-            .or_else(|| e.get("payload"))
+            .or_else(|| entries.get("payload"))
             .and_then(extract_assoc_entries)
-            .is_some_and(|ce| {
-                ce.get("type")
-                    .and_then(item_as_str)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("BackupStatus"))
-            });
-        direct || nested
-    })
+        {
+            if is_silent_plumbing_type(&assoc_type_lower(&ce)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` for items that should be skipped when picking a weave's 1-line summary in the
+/// weave list whenever a real user-facing message/record exists (e.g. silent plumbing, ephemeral
+/// thinking/tool trace steps, or background progress bars/workspace seed cards).
+pub(crate) fn is_non_preview_weave_item(item: &Item) -> bool {
+    if is_silent_plumbing_item(item) {
+        return true;
+    }
+    let Some(entries) = extract_assoc_entries(item) else {
+        return false;
+    };
+    let outer_t = assoc_type_lower(&entries);
+    let inner_opt = if matches!(outer_t.as_str(), "message" | "chatmessage") {
+        entries
+            .get("content")
+            .or_else(|| entries.get("payload"))
+            .and_then(extract_assoc_entries)
+    } else {
+        None
+    };
+    let eff_t = inner_opt
+        .as_ref()
+        .map(assoc_type_lower)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| outer_t.clone());
+    if matches!(eff_t.as_str(), "progressbar" | "workspace" | "agystatus" | "stagingnotice") {
+        return true;
+    }
+    let explicit_silent = extract_item_notify_override(item) == Some(false);
+    let no_branch = entries.get("no_branch?").is_some_and(axiom::is_truthy)
+        || inner_opt
+            .as_ref()
+            .and_then(|ie| ie.get("no_branch?"))
+            .is_some_and(axiom::is_truthy);
+    let hl = entries
+        .get("half_life")
+        .or_else(|| entries.get("half_life_seconds"))
+        .and_then(mapper::item_as_i64)
+        .or_else(|| {
+            inner_opt.as_ref().and_then(|ie| {
+                ie.get("half_life")
+                    .or_else(|| ie.get("half_life_seconds"))
+                    .and_then(mapper::item_as_i64)
+            })
+        });
+    if explicit_silent && no_branch && hl.is_some_and(|h| h > 0 && h <= 86_400) {
+        return true;
+    }
+    false
+}
+
+/// Recomputes `w.summary.preview` from the latest meaningful item in `w.items`, skipping
+/// internal plumbing, code/module packets, and ephemeral thinking/tool trace steps.
+pub(crate) fn refresh_weave_preview(
+    db_path: &Path,
+    w: &mut WeaveInstance,
+    fallback_item: Option<&Item>,
+) {
+    for rec in w.items.iter().rev() {
+        if is_non_preview_weave_item(&rec.item) {
+            continue;
+        }
+        let p = preview_summary_for_weave_record(db_path, w, &rec.item);
+        if !p.trim().is_empty() {
+            w.preview_update(&p);
+            return;
+        }
+    }
+    for rec in w.items.iter().rev() {
+        if is_silent_plumbing_item(&rec.item) {
+            continue;
+        }
+        let p = preview_summary_for_weave_record(db_path, w, &rec.item);
+        if !p.trim().is_empty() {
+            w.preview_update(&p);
+            return;
+        }
+    }
+    if let Some(fb) = fallback_item {
+        if !is_silent_plumbing_item(fb) {
+            let p = preview_summary_for_weave_record(db_path, w, fb);
+            if !p.trim().is_empty() {
+                w.preview_update(&p);
+            }
+        }
+    }
+}
+
+fn clean_preview_prose(raw: &str) -> String {
+    let mut prose_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        let mut s = trimmed;
+        while let Some(rest) = s.strip_prefix('#') {
+            s = rest;
+        }
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("> ") {
+            s = rest.trim_start();
+        }
+        let cleaned = s.replace("**", "");
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            prose_lines.push(collapsed);
+        }
+    }
+    if !prose_lines.is_empty() {
+        return prose_lines.join(" ");
+    }
+    // Fallback if message was solely a code block: take first non-fence line without raw kcats clutter
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("```") {
+            return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+    String::new()
+}
+
+fn humanize_camel_type(raw_t: &str) -> String {
+    let trimmed = raw_t.trim();
+    if trimmed.is_empty() {
+        return "Item".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut prev_lower = false;
+    for ch in trimmed.chars() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_lowercase();
+    }
+    out
 }
 
 
@@ -116,33 +322,34 @@ pub(crate) fn preview_summary_for_weave_record(db_path: &Path, w: &WeaveInstance
 
 pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
     match item {
-        Item::String(s) => (**s).clone(),
+        Item::Nothing => String::new(),
+        Item::String(s) => clean_preview_prose(s),
+        Item::Int(n) => n.to_string(),
+        Item::Float(f) => format!("{f}"),
+        Item::Bytes(b) => format!("{} bytes", b.len()),
+        Item::Program(_) => String::new(),
         other => {
             if let Some(entries) = extract_assoc_entries(other) {
                 let raw_t = entries
                     .get("type")
                     .and_then(item_as_str)
                     .unwrap_or_default();
+                let t_low = raw_t.trim().to_ascii_lowercase();
+                if t_low == "thinking" {
+                    return entries
+                        .get("title")
+                        .or_else(|| entries.get("summary"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "💭 Thinking…".to_string());
+                }
+                if is_silent_plumbing_type(&t_low) {
+                    return String::new();
+                }
                 if let Some((subj, _)) = intro_invite_subject_and_sender(&entries) {
                     format!("🔗 Introduction to {subj}")
-                } else if raw_t.eq_ignore_ascii_case("backupstatus") {
-                    let streams = entries
-                        .get("pinned_streams")
-                        .and_then(mapper::item_as_i64)
-                        .unwrap_or(0);
-                    let bytes = entries
-                        .get("stored_bytes")
-                        .and_then(mapper::item_as_i64)
-                        .unwrap_or(0);
-                    let size_str = if bytes >= 1_048_576 {
-                        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-                    } else if bytes >= 1024 {
-                        format!("{:.1} KB", bytes as f64 / 1024.0)
-                    } else {
-                        format!("{bytes} B")
-                    };
-                    format!("🛡️ Backup status · {streams} streams · {size_str}")
-                } else if raw_t.eq_ignore_ascii_case("backuphealth") {
+                } else if t_low == "backuphealth" {
                     let synced = entries
                         .get("synced_streams")
                         .and_then(mapper::item_as_i64)
@@ -168,13 +375,13 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                             .unwrap_or(0);
                         format!("🛡️ Backup health · {pinned} streams pinned")
                     }
-                } else if raw_t.eq_ignore_ascii_case("backupoffer") {
+                } else if t_low == "backupoffer" {
                     let targets = entries
                         .get("target_count")
                         .and_then(mapper::item_as_i64)
                         .unwrap_or(0);
                     format!("🛡️ Backup offer · {targets} streams")
-                } else if raw_t.eq_ignore_ascii_case("stream") {
+                } else if t_low == "stream" {
                     let sid = entries
                         .get("id")
                         .and_then(mapper::resolve_stream_id_field)
@@ -182,8 +389,7 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                     let (title, _, _, _) =
                         mapper::inspect_stream_contents(db_path, &sid, None, None);
                     format!("Shared stream: {title}")
-                } else if raw_t.eq_ignore_ascii_case("image") || raw_t.eq_ignore_ascii_case("photo")
-                {
+                } else if matches!(t_low.as_str(), "image" | "photo") {
                     let label = entries
                         .get("caption")
                         .or_else(|| entries.get("title"))
@@ -194,23 +400,27 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                                 .filter(|v| item_as_str(v).as_deref() != Some(""))
                         })
                         .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "Image".to_string());
                     format!("🖼️ {label}")
-                } else if raw_t.eq_ignore_ascii_case("document")
-                    || raw_t.eq_ignore_ascii_case("documentsummary")
-                    || raw_t.eq_ignore_ascii_case("article")
-                    || raw_t.eq_ignore_ascii_case("blogpost")
-                {
+                } else if matches!(
+                    t_low.as_str(),
+                    "document" | "documentsummary" | "article" | "blogpost"
+                ) {
                     let label = entries
                         .get("title")
                         .or_else(|| entries.get("name"))
                         .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "Document".to_string());
                     let summary_raw = entries
                         .get("summary")
+                        .or_else(|| entries.get("body"))
                         .and_then(item_as_str)
-                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                        .filter(|s| !s.is_empty());
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty() && *s != label);
                     if let Some(excerpt) = summary_raw {
                         let clipped = if excerpt.chars().count() > 140 {
                             let head: String = excerpt.chars().take(139).collect();
@@ -222,30 +432,309 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                     } else {
                         format!("📄 {label}")
                     }
-                } else if raw_t.eq_ignore_ascii_case("audio")
-                    || raw_t.eq_ignore_ascii_case("voice")
-                    || raw_t.eq_ignore_ascii_case("voicenote")
-                {
+                } else if matches!(t_low.as_str(), "audio" | "voice" | "voicenote") {
                     let label = entries
                         .get("title")
                         .or_else(|| entries.get("name"))
                         .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "Voice Note".to_string());
                     format!("🎙️ {label}")
-                } else if raw_t.eq_ignore_ascii_case("message")
-                    || raw_t.eq_ignore_ascii_case("chatmessage")
-                {
+                } else if t_low == "video" {
+                    let label = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Video".to_string());
+                    format!("🎬 {label}")
+                } else if matches!(t_low.as_str(), "file" | "fileattachment") {
+                    let label = entries
+                        .get("filename")
+                        .or_else(|| entries.get("title"))
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "File".to_string());
+                    format!("📎 {label}")
+                } else if t_low == "book" {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Book".to_string());
+                    let author = entries
+                        .get("author")
+                        .or_else(|| entries.get("creator"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty());
+                    if let Some(a) = author {
+                        format!("📚 {title} — {a}")
+                    } else {
+                        format!("📚 {title}")
+                    }
+                } else if matches!(t_low.as_str(), "flightstatus" | "flightstate") {
+                    let title = entries
+                        .get("title")
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let code = entries
+                                .get("flight")
+                                .or_else(|| entries.get("flight_iata"))
+                                .and_then(item_as_str)
+                                .unwrap_or_else(|| "Flight".to_string());
+                            format!("✈️ {code}")
+                        });
+                    let desc = entries
+                        .get("description")
+                        .or_else(|| entries.get("status"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty());
+                    if let Some(d) = desc {
+                        format!("{title} — {d}")
+                    } else {
+                        title
+                    }
+                } else if t_low == "flightevent" {
+                    entries
+                        .get("summary")
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let code = entries
+                                .get("flight_iata")
+                                .and_then(item_as_str)
+                                .unwrap_or_else(|| "Flight".to_string());
+                            let kind = entries
+                                .get("kind")
+                                .and_then(item_as_str)
+                                .unwrap_or_else(|| "update".to_string());
+                            format!("✈️ {code}: {kind}")
+                        })
+                } else if matches!(t_low.as_str(), "replytext" | "note") {
+                    entries
+                        .get("text")
+                        .or_else(|| entries.get("body"))
+                        .or_else(|| entries.get("content"))
+                        .or_else(|| entries.get("summary"))
+                        .or_else(|| entries.get("title"))
+                        .map(|c| preview_summary_for_item(db_path, c))
+                        .unwrap_or_default()
+                } else if matches!(t_low.as_str(), "message" | "chatmessage") {
                     entries
                         .get("content")
                         .or_else(|| entries.get("payload"))
                         .or_else(|| entries.get("text"))
                         .map(|c| preview_summary_for_item(db_path, c))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            entries
+                                .get("title")
+                                .or_else(|| entries.get("summary"))
+                                .and_then(item_as_str)
+                                .map(|s| clean_preview_prose(&s))
+                        })
                         .unwrap_or_default()
+                } else if matches!(t_low.as_str(), "program" | "kcatsprogram") {
+                    entries
+                        .get("value")
+                        .filter(|v| !matches!(v, Item::Program(_) | Item::List(_) | Item::Nothing))
+                        .map(|v| preview_summary_for_item(db_path, v))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Submitted answer".to_string())
+                } else if t_low == "progressbar" {
+                    let label = entries
+                        .get("label")
+                        .or_else(|| entries.get("title"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .unwrap_or_default();
+                    let detail = entries
+                        .get("detail")
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .unwrap_or_default();
+                    match (label.is_empty(), detail.is_empty()) {
+                        (false, false) => format!("{label} · {detail}"),
+                        (false, true) => label,
+                        (true, false) => detail,
+                        (true, true) => "Progress".to_string(),
+                    }
+                } else if matches!(t_low.as_str(), "subverseidentity" | "person" | "contact") {
+                    let name = entries
+                        .get("display_name")
+                        .or_else(|| entries.get("full_name"))
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Contact".to_string());
+                    name
+                } else if t_low == "calendarevent" {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("summary"))
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Calendar event".to_string());
+                    format!("📅 {title}")
+                } else if matches!(t_low.as_str(), "location" | "place") {
+                    let label = entries
+                        .get("name")
+                        .or_else(|| entries.get("title"))
+                        .or_else(|| entries.get("address"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let lat = entries.get("lat").and_then(mapper::item_as_f64)?;
+                            let lon = entries.get("lon").and_then(mapper::item_as_f64)?;
+                            Some(format!("{lat:.4}, {lon:.4}"))
+                        })
+                        .unwrap_or_else(|| "Location".to_string());
+                    format!("📍 {label}")
+                } else if t_low == "invoice" {
+                    let label = entries
+                        .get("fiat_display")
+                        .or_else(|| entries.get("amount_display"))
+                        .or_else(|| entries.get("memo"))
+                        .or_else(|| entries.get("title"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Lightning invoice".to_string());
+                    format!("⚡ {label}")
+                } else if t_low == "toolapprovalrequest" {
+                    let tool = entries
+                        .get("tool")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "tool".to_string());
+                    let cmd = entries
+                        .get("command")
+                        .or_else(|| entries.get("summary"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty());
+                    if let Some(c) = cmd {
+                        format!("⚠️ Approval needed: {tool} — {c}")
+                    } else {
+                        format!("⚠️ Approval needed: {tool}")
+                    }
+                } else if t_low == "workspace" {
+                    let name = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .or_else(|| entries.get("slug"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Workspace".to_string());
+                    format!("📁 {name}")
+                } else if t_low == "weave" {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .map(|s| clean_preview_prose(&s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Weave".to_string());
+                    let icon = entries
+                        .get("icon")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "🧶".to_string());
+                    format!("{icon} {title}")
                 } else {
-                    other.emit()
+                    // Generic association fallback — extract human-readable fields, NEVER raw kcats EDN
+                    let pick_field = |keys: &[&str]| -> Option<String> {
+                        for &k in keys {
+                            if let Some(val) = entries.get(k).and_then(item_as_str) {
+                                let cleaned = clean_preview_prose(&val);
+                                if !cleaned.is_empty() {
+                                    return Some(cleaned);
+                                }
+                            }
+                        }
+                        None
+                    };
+                    let primary = pick_field(&[
+                        "title",
+                        "display_name",
+                        "full_name",
+                        "name",
+                        "label",
+                        "filename",
+                        "subject",
+                    ]);
+                    let secondary = pick_field(&[
+                        "summary",
+                        "description",
+                        "text",
+                        "body",
+                        "caption",
+                        "note",
+                        "detail",
+                        "status",
+                    ]);
+                    match (primary, secondary) {
+                        (Some(p), Some(s)) if p != s => format!("{p} — {s}"),
+                        (Some(p), _) => p,
+                        (None, Some(s)) => s,
+                        (None, None) => {
+                            if !raw_t.trim().is_empty() {
+                                humanize_camel_type(&raw_t)
+                            } else {
+                                String::new()
+                            }
+                        }
+                    }
                 }
+            } else if let Item::List(l) = other {
+                if l.is_empty() {
+                    String::new()
+                } else if let Some(first) = l.front() {
+                    if extract_assoc_entries(first).is_some() {
+                        let first_sum = preview_summary_for_item(db_path, first);
+                        if !first_sum.is_empty() && l.len() > 1 {
+                            format!("{first_sum} (+{} more)", l.len() - 1)
+                        } else {
+                            first_sum
+                        }
+                    } else if matches!(first, Item::String(_)) {
+                        preview_summary_for_item(db_path, first)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else if let Item::Word(w) = other {
+                let s = w.data.as_ref();
+                if s == "✅" {
+                    "Yes".to_string()
+                } else {
+                    String::new()
+                }
+            } else if matches!(other, Item::Error(_)) {
+                "⚠️ Error".to_string()
             } else {
-                other.emit()
+                String::new()
             }
         }
     }
@@ -294,7 +783,9 @@ pub(crate) fn append_outbound_item_to_weave(
         let Some(weave) = guard.weaves.get_mut(weave_id) else {
             return None;
         };
-        weave.preview_update(&preview_str);
+        if !is_non_preview_weave_item(&item) && !preview_str.trim().is_empty() {
+            weave.preview_update(&preview_str);
+        }
         let ann = if weave.kind == WeaveKind::Peer {
             weave.peer_root.clone().zip(weave.peer_dh_pub.clone())
         } else {
@@ -904,19 +1395,42 @@ pub(crate) fn spawn_weave_input_watchers(
                         if is_unseen && notify_explicit {
                             let node_eval = Arc::clone(&node_live);
                             let wid_eval = wid_task.clone();
-                            let msg_for_notify = ev_item.clone();
-                            let notif_body =
-                                message_body_for_notification(&node_live.db_path, &ev_item, None, None);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                maybe_evaluate_and_emit_notification(
-                                    &node_eval,
-                                    &wid_eval,
-                                    &msg_for_notify,
-                                    &notif_body,
-                                    snip_sent,
-                                );
-                            })
-                            .await;
+                            let materialized_opt = {
+                                let g = node_live.inner.lock().unwrap();
+                                g.weaves.get(&wid_task).and_then(|w| {
+                                    w.items
+                                        .iter()
+                                        .rev()
+                                        .find(|r| {
+                                            r.id == target_id
+                                                || extract_weave_item_meta(&r.id, &r.item)
+                                                    .matches_id(&target_id)
+                                        })
+                                        .map(|r| r.item.clone())
+                                })
+                            };
+                            if let Some(msg_for_notify) = materialized_opt {
+                                if !is_silent_plumbing_item(&msg_for_notify) {
+                                    let notif_body = message_body_for_notification(
+                                        &node_live.db_path,
+                                        &msg_for_notify,
+                                        None,
+                                        None,
+                                    );
+                                    if !notif_body.trim().is_empty() {
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            maybe_evaluate_and_emit_notification(
+                                                &node_eval,
+                                                &wid_eval,
+                                                &msg_for_notify,
+                                                &notif_body,
+                                                snip_sent,
+                                            );
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
                         }
                     }
                     continue;
@@ -1693,7 +2207,9 @@ pub(crate) fn spawn_weave_display_pump(
                             || (w.kind == WeaveKind::Custom
                                 && !w.summary.has_local_input
                                 && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
-                        w.preview_update(&preview_str);
+                        if !is_non_preview_weave_item(&item) && !preview_str.trim().is_empty() {
+                            w.preview_update(&preview_str);
+                        }
                         let replaced = if let Some((target_id, op_opt, code, snip_sent, _)) =
                             extract_snippet_from_stream_item(&item)
                         {
@@ -1737,6 +2253,7 @@ pub(crate) fn spawn_weave_display_pump(
                             false
                         };
                         sync_weave_intro_note(w);
+                        refresh_weave_preview(&node.db_path, w, None);
                         any_updated = true;
                         (track_cursor, replaced)
                     } else {

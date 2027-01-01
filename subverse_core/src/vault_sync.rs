@@ -2460,13 +2460,7 @@ pub(crate) fn parse_message_from_stream_item(
 }
 
 fn update_weave_preview_from_last(db_path: &Path, w: &mut WeaveInstance, fallback_item: Option<&Item>) {
-    if let Some(last) = w.items.last() {
-        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
-        w.preview_update(&last_preview);
-    } else if let Some(fb) = fallback_item {
-        let p = preview_summary_for_weave_record(db_path, w, fb);
-        w.preview_update(&p);
-    }
+    refresh_weave_preview(db_path, w, fallback_item);
 }
 
 /// Inserts or in-place replaces a weave record (`[replace ✅]` / `[replace_key "..."]`).
@@ -2536,11 +2530,10 @@ pub(crate) fn insert_or_replace_weave_record(
     if !w.seen_msg_ids.insert(rec_id.clone()) {
         return (false, false);
     }
-    let preview = preview_summary_for_weave_record(db_path, w, &msg_item);
     let rec = WeaveRecord {
         id: rec_id,
         sent_at,
-        item: msg_item,
+        item: msg_item.clone(),
     };
     if w.items.last().is_none_or(|last| sent_at >= last.sent_at) {
         w.items.push(rec);
@@ -2549,12 +2542,7 @@ pub(crate) fn insert_or_replace_weave_record(
         w.items.insert(pos, rec);
     }
     sync_weave_intro_note(w);
-    if let Some(last) = w.items.last() {
-        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
-        w.preview_update(&last_preview);
-    } else {
-        w.preview_update(&preview);
-    }
+    refresh_weave_preview(db_path, w, Some(&msg_item));
     (true, false)
 }
 
@@ -3012,9 +3000,6 @@ pub(crate) fn hydrate_weave_inputs_sync(
         let _ = register_write_cap_in_store(db_path, out_cap);
     }
     w.items.sort_by_key(|r| r.sent_at);
-    if let Some(last) = w.items.last() {
-        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
-        w.preview_update(&last_preview);
-    }
+    refresh_weave_preview(db_path, w, None);
     to_watch
 }

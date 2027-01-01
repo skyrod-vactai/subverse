@@ -719,6 +719,9 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
     default_body: &str,
     timestamp_ms: i64,
 ) {
+    if is_silent_plumbing_item(item) {
+        return;
+    }
     let db_names = (*node.cached_identity_names()).clone();
     let raw_id_graph = node.cached_identity_link_graph();
     let snapshot = {
@@ -818,6 +821,9 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
                 _ => weave_title.clone(),
             });
             let body = body_opt.unwrap_or_else(|| default_body.to_string());
+            if body.trim().is_empty() {
+                return;
+            }
             node.host.on_event(NodeEvent::Notify {
                 notification: NotificationPayload {
                     weave_id: weave_id.to_string(),

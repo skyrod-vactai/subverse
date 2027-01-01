@@ -3258,7 +3258,17 @@ pub(crate) fn lookup_weave_id_flexible(
 }
 impl WeaveInstance {
     pub(crate) fn preview_update(&mut self, text: &str) {
-        self.summary.preview = text.chars().take(52).collect();
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return;
+        }
+        let mut chars = collapsed.chars();
+        let head: String = chars.by_ref().take(80).collect();
+        self.summary.preview = if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        };
     }
 }
 
