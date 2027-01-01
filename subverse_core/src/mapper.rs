@@ -3460,7 +3460,7 @@ impl<'a> ArenaBuilder<'a> {
         let (author_id, author_name) = if raw_author_id.is_empty() {
             (
                 String::new(),
-                doc_wire_fb.unwrap_or_else(|| "Author".to_string()),
+                doc_wire_fb.unwrap_or_default(),
             )
         } else if let Some(resolver) = self.identity_resolver {
             let res =

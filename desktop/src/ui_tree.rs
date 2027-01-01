@@ -752,79 +752,45 @@ fn render_ui_node<'a>(
                 }
             }
 
+            let show_author_in_card = show_actions || ctx.expand_documents_inline;
+            let has_author_profile =
+                show_author_in_card && !author_id.is_empty() && author_id != "anon";
             let mut meta_parts = Vec::new();
-            if author_id.is_empty() || author_id == "anon" {
-                if !author_name.is_empty() {
-                    meta_parts.push(author_name.clone());
-                }
+            if show_author_in_card && !has_author_profile && !author_name.is_empty() {
+                meta_parts.push(author_name.clone());
             }
             if !published_at_display.is_empty() {
                 meta_parts.push(published_at_display.clone());
             }
-            meta_parts.push(format!("{} min read", (*reading_time_mins).max(1)));
+            if show_actions || ctx.expand_documents_inline || *reading_time_mins > 1 {
+                meta_parts.push(format!("{} min read", (*reading_time_mins).max(1)));
+            }
             let meta_line = meta_parts.join(" · ");
 
+            let title_size = if ctx.expand_documents_inline { 19 } else { 16 };
             let mut top_bar = row![
-                container(
-                    row![
-                        text("📄").size(12).font(EMOJI_FONT),
-                        text("Document").size(11).font(Font::MONOSPACE).color(p.accent),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([2, 7])
-                .style(chip_box(dark, 6.0)),
+                selectable_text(title.as_str())
+                    .size(title_size)
+                    .font(Font {
+                        weight: FontWeight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+                horizontal_space(),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
-            if !author_id.is_empty() && author_id != "anon" {
-                let lbl = format!(
-                    "{} Root ID",
-                    if author_name.is_empty() {
-                        "Author"
-                    } else {
-                        author_name.as_str()
-                    }
-                );
-                top_bar = top_bar.push(visual_hash_badge(
-                    author_id,
-                    &lbl,
-                    18.0,
-                    dark,
-                    UiAction::IdBadge,
-                ));
-                let author_label = if author_name.trim().is_empty() {
-                    "No public name"
-                } else {
-                    author_name.as_str()
-                };
+            if !ctx.expand_documents_inline {
                 top_bar = top_bar.push(
-                    button(text(author_label).size(11).color(p.accent))
-                        .padding([1, 5])
-                        .style(subtle_button(dark, false, 4.0))
-                        .on_press(UiAction::OpenIdentityProfile(author_id.clone())),
+                    button(text("📖 Read").size(11))
+                        .padding([3, 9])
+                        .style(subtle_button(dark, true, 6.0))
+                        .on_press(UiAction::OpenDocumentReader {
+                            item_handle: node.item_handle.clone(),
+                            doc_id: doc_id.clone(),
+                        }),
                 );
             }
-            top_bar = top_bar
-                .push(selectable_text(meta_line).size(11).color(p.text_muted))
-                .push(horizontal_space())
-                .push(
-                    button(
-                        text(if ctx.expand_documents_inline {
-                            "📖 Reader"
-                        } else {
-                            "📖 Read"
-                        })
-                        .size(11),
-                    )
-                    .padding([3, 9])
-                    .style(subtle_button(dark, !ctx.expand_documents_inline, 6.0))
-                    .on_press(UiAction::OpenDocumentReader {
-                        item_handle: node.item_handle.clone(),
-                        doc_id: doc_id.clone(),
-                    }),
-                );
 
             if let Some(ref h) = node.item_handle {
                 top_bar = top_bar.push(plus_stack_button(
@@ -836,16 +802,41 @@ fn render_ui_node<'a>(
             }
             card_col = card_col.push(top_bar);
 
-            let title_size = if ctx.expand_documents_inline { 19 } else { 16 };
-            card_col = card_col.push(
-                selectable_text(title.as_str())
-                    .size(title_size)
-                    .font(Font {
-                        weight: FontWeight::Bold,
-                        ..Font::DEFAULT
-                    })
-                    .color(p.text_primary),
-            );
+            if has_author_profile || !meta_line.is_empty() {
+                let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
+                if has_author_profile {
+                    let lbl = format!(
+                        "{} Root ID",
+                        if author_name.is_empty() {
+                            "Author"
+                        } else {
+                            author_name.as_str()
+                        }
+                    );
+                    meta_row = meta_row.push(visual_hash_badge(
+                        author_id,
+                        &lbl,
+                        18.0,
+                        dark,
+                        UiAction::IdBadge,
+                    ));
+                    let author_label = if author_name.trim().is_empty() {
+                        "No public name"
+                    } else {
+                        author_name.as_str()
+                    };
+                    meta_row = meta_row.push(
+                        button(text(author_label).size(11).color(p.accent))
+                            .padding([1, 5])
+                            .style(subtle_button(dark, false, 4.0))
+                            .on_press(UiAction::OpenIdentityProfile(author_id.clone())),
+                    );
+                }
+                if !meta_line.is_empty() {
+                    meta_row = meta_row.push(selectable_text(meta_line).size(11).color(p.text_muted));
+                }
+                card_col = card_col.push(meta_row);
+            }
 
             if !ctx.expand_documents_inline {
                 let mut preview_row = row![].spacing(10).align_y(Alignment::Center);
@@ -1644,17 +1635,19 @@ fn render_ui_node<'a>(
                 row![selectable_text(heading).size(14).color(p.text_primary)]
                     .spacing(8)
                     .align_y(Alignment::Center);
-            if let (Some(_), Some(t_lbl)) = (title.as_deref(), type_label.as_deref()) {
-                heading_row = heading_row.push(
-                    container(
-                        selectable_text(t_lbl)
-                            .size(11)
-                            .font(Font::MONOSPACE)
-                            .color(p.accent),
-                    )
-                    .padding([2, 6])
-                    .style(chip_box(dark, 5.0)),
-                );
+            if ctx.in_stack_inspector {
+                if let (Some(_), Some(t_lbl)) = (title.as_deref(), type_label.as_deref()) {
+                    heading_row = heading_row.push(
+                        container(
+                            selectable_text(t_lbl)
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(p.accent),
+                        )
+                        .padding([2, 6])
+                        .style(chip_box(dark, 5.0)),
+                    );
+                }
             }
             title_col = title_col.push(heading_row);
             if let Some(desc) = description {

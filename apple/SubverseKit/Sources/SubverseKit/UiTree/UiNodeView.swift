@@ -806,13 +806,16 @@ public struct UiNodeView: View {
                             .lineLimit(3)
                             .textSelection(.enabled)
                     }
-                    HStack(spacing: 8) {
-                        if !authorName.isEmpty { Text(authorName) }
-                        if !publishedAtDisplay.isEmpty { Text("· \(publishedAtDisplay)") }
-                        if readingTimeMins > 0 { Text("· \(readingTimeMins) min read") }
+                    let metaParts: [String] = [
+                        (depth == 0 && !authorName.isEmpty) ? authorName : nil,
+                        !publishedAtDisplay.isEmpty ? publishedAtDisplay : nil,
+                        (depth == 0 || readingTimeMins > 1) && readingTimeMins > 0 ? "\(readingTimeMins) min read" : nil,
+                    ].compactMap { $0 }
+                    if !metaParts.isEmpty {
+                        Text(metaParts.joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
                 }
                 Spacer(minLength: 4)
                 if let handle = node.itemHandle {
@@ -1010,7 +1013,7 @@ public struct UiNodeView: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    if let typeLabel, !typeLabel.isEmpty {
+                    if (inStackContext || (title ?? "").isEmpty), let typeLabel, !typeLabel.isEmpty {
                         Text(typeLabel)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)

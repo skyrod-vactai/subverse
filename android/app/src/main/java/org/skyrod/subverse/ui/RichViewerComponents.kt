@@ -782,11 +782,13 @@ fun MarkdownDocumentCard(
     val accentColor = MaterialTheme.colorScheme.primary
     val highlighted = node.onStack || node.sealedInTosStream
 
-    val hasAuthorProfile = doc.authorId.isNotBlank() && doc.authorId != "anon"
+    val showAuthorInCard = showActions
+    val hasAuthorProfile = showAuthorInCard && doc.authorId.isNotBlank() && doc.authorId != "anon"
+    val showReadingTime = showActions || doc.readingTimeMins > 1u
     val meta = listOfNotNull(
-        if (hasAuthorProfile) null else doc.authorName.takeIf { it.isNotBlank() },
+        if (!showAuthorInCard || hasAuthorProfile) null else doc.authorName.takeIf { it.isNotBlank() },
         doc.publishedAtDisplay.takeIf { it.isNotBlank() },
-        "${max(doc.readingTimeMins.toInt(), 1)} min read"
+        if (showReadingTime) "${max(doc.readingTimeMins.toInt(), 1)} min read" else null
     ).joinToString(" · ")
 
     Surface(
@@ -812,52 +814,16 @@ fun MarkdownDocumentCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Text(
-                        text = "📄 Document",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = accentColor,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-                if (hasAuthorProfile) {
-                    VisualHashBadge(
-                        rootId = doc.authorId,
-                        label = "${doc.authorName.ifBlank { "Author" }} Root ID",
-                        size = 18.dp
-                    )
-                    DisableSelection {
-                        Text(
-                            text = doc.authorName.ifBlank { "No public name" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = accentColor,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable { callbacks.onOpenIdentityProfile?.invoke(doc.authorId) }
-                                .padding(horizontal = 3.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-                if (meta.isNotEmpty()) {
-                    Text(
-                        text = meta,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    Spacer(modifier = Modifier.weight(1f))
-                }
+                Text(
+                    text = doc.title.ifBlank { "Untitled Document" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 if (callbacks.onOpenDocReader != null) {
                     DisableSelection {
                         OutlinedButton(
@@ -878,13 +844,42 @@ fun MarkdownDocumentCard(
                 }
             }
 
-            Text(
-                text = doc.title.ifBlank { "Untitled Document" },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (hasAuthorProfile || meta.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (hasAuthorProfile) {
+                        VisualHashBadge(
+                            rootId = doc.authorId,
+                            label = "${doc.authorName.ifBlank { "Author" }} Root ID",
+                            size = 18.dp
+                        )
+                        DisableSelection {
+                            Text(
+                                text = doc.authorName.ifBlank { "No public name" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accentColor,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { callbacks.onOpenIdentityProfile?.invoke(doc.authorId) }
+                                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
 
             val heroImage = doc.heroMediaNode?.toInt()
                 ?.let { tree.nodes.getOrNull(it)?.kind as? UiKind.Image }
