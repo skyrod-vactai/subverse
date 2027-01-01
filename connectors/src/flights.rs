@@ -1408,14 +1408,21 @@ pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: 
         snap.remaining_nm = Some(rem_nm.round() as i64);
         if let (Some(dlat), Some(dlon)) = (snap.dep_lat, snap.dep_lon) {
             let total_nm = haversine_nm(dlat, dlon, alat, alon);
-            if total_nm > 10.0 && snap.progress_pct.is_none() {
+            if total_nm > 10.0 && (snap.progress_pct.is_none() || snap.source.contains("adsb")) {
                 let pct = ((1.0 - rem_nm / total_nm) * 100.0).clamp(0.0, 100.0).round() as i64;
-                snap.progress_pct = Some(pct);
+                snap.progress_pct = Some(match snap.progress_pct {
+                    Some(prev) => pct.max(prev),
+                    None => pct,
+                });
             }
         }
         // Compute live ETA from ground speed when airborne and no API ETA is present
         let gs = snap.ground_speed_kt.unwrap_or(0);
-        if gs >= 80 && snap.status.eq_ignore_ascii_case("en-route") {
+        let is_airborne = matches!(
+            snap.status.to_ascii_lowercase().as_str(),
+            "en-route" | "active" | "airborne"
+        );
+        if gs >= 80 && is_airborne {
             let rem_mins = ((rem_nm / (gs as f64)) * 60.0).round().max(1.0) as i64;
             snap.eta_remaining_mins = Some(rem_mins);
             if !snap.source.starts_with("airlabs") {
@@ -1432,6 +1439,21 @@ pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: 
                 if !hhmm.is_empty() {
                     snap.arr_estimated = Some(format!("{hhmm} ({dur})"));
                 }
+            }
+        }
+    }
+
+    // Prefer scheduled/estimated arrival timestamp countdown when airborne (accounts for descent & approach)
+    let is_airborne = matches!(
+        snap.status.to_ascii_lowercase().as_str(),
+        "en-route" | "active" | "airborne"
+    );
+    if is_airborne && snap.fetched_at_ms > 0 {
+        let ref_secs = snap.fetched_at_ms / 1000;
+        if let Some(arr_ts) = snap.arr_estimated_ts.or(snap.arr_scheduled_ts) {
+            let diff_secs = arr_ts - ref_secs;
+            if diff_secs > 30 && diff_secs <= 24 * 3600 {
+                snap.eta_remaining_mins = Some(((diff_secs + 30) / 60).max(1));
             }
         }
     }
@@ -1855,6 +1877,53 @@ pub fn build_flight_event_item(flight: &NormalizedFlight, ch: &FlightChange, idx
     assoc_pairs(pairs)
 }
 
+pub fn format_duration_hm(mins: i64) -> String {
+    let m_tot = mins.max(1);
+    if m_tot >= 60 {
+        let h = m_tot / 60;
+        let m = m_tot % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        format!("{m_tot}m")
+    }
+}
+
+pub fn nm_to_miles(nm: i64) -> i64 {
+    ((nm as f64) * 1.15077945).round() as i64
+}
+
+pub fn remaining_flight_mins_at(snap: &FlightSnapshot, ref_ms: i64) -> Option<i64> {
+    let status_low = snap.status.to_ascii_lowercase();
+    if !matches!(status_low.as_str(), "en-route" | "active" | "airborne") {
+        return None;
+    }
+    if ref_ms > 0 {
+        let ref_secs = ref_ms / 1000;
+        if let Some(arr_ts) = snap.arr_estimated_ts.or(snap.arr_scheduled_ts) {
+            let diff_secs = arr_ts - ref_secs;
+            if diff_secs > 30 && diff_secs <= 24 * 3600 {
+                return Some(((diff_secs + 30) / 60).max(1));
+            }
+        }
+    }
+    snap.eta_remaining_mins.filter(|&m| m > 0 && m <= 24 * 60)
+}
+
+fn format_remaining_time_and_miles(rem_mins: Option<i64>, rem_nm: Option<i64>) -> Option<String> {
+    let t_opt = rem_mins.filter(|&m| m > 0).map(format_duration_hm);
+    let mi_opt = rem_nm.filter(|&nm| nm > 0).map(nm_to_miles);
+    match (t_opt, mi_opt) {
+        (Some(t), Some(mi)) => Some(format!("{t} · {mi} mi left")),
+        (Some(t), None) => Some(format!("{t} left")),
+        (None, Some(mi)) => Some(format!("{mi} mi left")),
+        (None, None) => None,
+    }
+}
+
 fn format_airborne_telemetry(snap: &FlightSnapshot) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(alt) = snap.altitude_ft {
@@ -1951,12 +2020,20 @@ pub fn build_flight_card_item(
     } else {
         None
     };
+    let rem_summary = if !is_landed && !is_cancelled {
+        format_remaining_time_and_miles(
+            remaining_flight_mins_at(snap, snap.fetched_at_ms),
+            snap.remaining_nm,
+        )
+    } else {
+        None
+    };
     let active_pct = snap.progress_pct.filter(|&p| p > 0 && !is_landed && !is_cancelled);
     if let Some(pct) = active_pct {
         let label = telemetry.unwrap_or_else(|| "In Flight".to_string());
-        let detail = match snap.remaining_nm {
-            Some(nm) if nm > 0 => format!("{pct}% · {nm} nm left"),
-            _ => format!("{pct}%"),
+        let detail = match rem_summary {
+            Some(ref rem) => format!("{pct}% · {rem}"),
+            None => format!("{pct}%"),
         };
         let tone = if snap.effective_delay_mins().unwrap_or(0) >= DELAY_ALERT_THRESHOLD_MINS {
             "warn"
@@ -1972,9 +2049,9 @@ pub fn build_flight_card_item(
         ]);
         pairs.push(("progress", bar));
     } else if let Some(live) = telemetry {
-        let live_val = match snap.remaining_nm {
-            Some(nm) if nm > 0 && !is_landed => format!("{live} · {nm} nm left"),
-            _ => live,
+        let live_val = match rem_summary {
+            Some(ref rem) => format!("{live} · {rem}"),
+            None => live,
         };
         pairs.push(("live", live_val.fit()));
     }
@@ -2200,13 +2277,21 @@ fn format_list_text(st: &mut PersistedFlightsState, weave_id: &str, has_airlabs:
     let mut lines = vec![format!("✈️ Tracking {} flight(s):", mine.len())];
     for w in mine {
         let detail = match &w.last_snapshot {
-            Some(s) => format!(
-                "{} ({}) — {} · {} track pts",
-                s.flight_iata,
-                s.route_display(),
-                s.status_badge(),
-                w.track_count
-            ),
+            Some(s) => {
+                let rem_part = format_remaining_time_and_miles(
+                    remaining_flight_mins_at(s, now_epoch_ms().max(s.fetched_at_ms)),
+                    s.remaining_nm,
+                )
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
+                format!(
+                    "{} ({}) — {}{rem_part} · {} track pts",
+                    s.flight_iata,
+                    s.route_display(),
+                    s.status_badge(),
+                    w.track_count
+                )
+            }
             None => format!("{} ({}) — waiting for data", w.flight.flight_iata, w.flight.flight_date),
         };
         lines.push(format!("• {detail}"));
@@ -2611,9 +2696,16 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                         };
                         let before = snap.clone();
                         enrich_snapshot_with_route_and_eta(snap, route_copy.as_ref());
+                        if let Some(live_rem) =
+                            remaining_flight_mins_at(snap, now_epoch_ms().max(snap.fetched_at_ms))
+                        {
+                            snap.eta_remaining_mins = Some(live_rem);
+                        }
                         if *snap != before {
                             dirty = true;
                         }
+                        let mut card_snap = snap.clone();
+                        card_snap.fetched_at_ms = now_epoch_ms().max(snap.fetched_at_ms);
                         let flight = w.flight.clone();
                         let track_count = w.track_count;
                         let active_flag = w.landed_at_ms.is_none();
@@ -2621,7 +2713,7 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                             w.followers.iter().map(|s| s.clone().fit()).collect();
                         let state_record = build_flight_state_item(&flight, snap, track_count);
                         let card_record =
-                            build_flight_card_item(&flight, snap, track_count, false);
+                            build_flight_card_item(&flight, &card_snap, track_count, false);
                         boot_events.push(assoc_pairs(vec![
                             ("kind", "flight_update".to_string().fit()),
                             ("flight_key", flight.key().fit()),
@@ -3319,11 +3411,14 @@ mod tests {
         assert_eq!(to_s, "RDU · T2, Gate C1 · Est 11:52 (Sched 11:59)");
         assert!(from_s.chars().count() <= 48 && to_s.chars().count() <= 48);
 
-        // Airborne card should include native ProgressBar widget
+        // Airborne card should include native ProgressBar widget with remaining time + miles
         let mut airborne = pre_dep.clone();
         airborne.status = "en-route".to_string();
         airborne.progress_pct = Some(62);
         airborne.remaining_nm = Some(130);
+        airborne.eta_remaining_mins = Some(28);
+        airborne.arr_estimated_ts = None;
+        airborne.arr_scheduled_ts = None;
         airborne.altitude_ft = Some(33000);
         airborne.ground_speed_kt = Some(450);
         let air_card = build_flight_card_item(&nf, &airborne, 12, false);
@@ -3331,6 +3426,14 @@ mod tests {
         let bar_entries = extract_assoc_entries(air_entries.get("progress").unwrap()).expect("ProgressBar assoc");
         assert_eq!(item_as_str(bar_entries.get("type").unwrap()).as_deref(), Some("ProgressBar"));
         assert_eq!(item_as_str(bar_entries.get("label").unwrap()).as_deref(), Some("FL330 · 450 kt"));
-        assert_eq!(item_as_str(bar_entries.get("detail").unwrap()).as_deref(), Some("62% · 130 nm left"));
+        assert_eq!(item_as_str(bar_entries.get("detail").unwrap()).as_deref(), Some("62% · 28m · 150 mi left"));
+
+        // When arr_estimated_ts is available, remaining flight time counts down to arrival timestamp
+        airborne.fetched_at_ms = 1_800_000_000_000;
+        airborne.arr_estimated_ts = Some(1_800_000_000 + 75 * 60);
+        let air_card2 = build_flight_card_item(&nf, &airborne, 12, false);
+        let air_entries2 = extract_assoc_entries(&air_card2).expect("airborne card2 assoc");
+        let bar_entries2 = extract_assoc_entries(air_entries2.get("progress").unwrap()).expect("ProgressBar assoc2");
+        assert_eq!(item_as_str(bar_entries2.get("detail").unwrap()).as_deref(), Some("62% · 1h 15m · 150 mi left"));
     }
 }
