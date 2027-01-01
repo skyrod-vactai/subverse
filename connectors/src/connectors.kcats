@@ -1082,30 +1082,55 @@
                  [type] "MapTile" assign]]]]
   [map-apply-cell-tier
    [[spec [[[association ev] [association st]] [association]]]
-    [doc "Writes a progressive tier of fetched/revalidated MapTile records (and final 16 child MapSubstream pointers) into the QuadKey cell stream."]
-    [definition [[[st 2️⃣] [ev 1️⃣]] 🎒 association
-                 👥 [st] 🔍 over [ev prefix] 🔍 map-register-cell-meta
-                 👥 [map-ensure-cell-pipe] 🪄
-                 [meta pipe st] label 🔗
-                 👥 [ev tiles] 🔍
-                 [map-build-tile-node over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
-                 👥 [ev revalidated] 🔍
-                 [[fetched_at node] [[blob_complete] unassign [fetched_at] 🔀 assign] 🤹 •🗑️
-                  over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
-                 👥 [ev is_final] 🔍
-                 [🗑️ 👥 [meta children] 🔍
+    [doc "Writes a progressive tier of fetched/revalidated MapTile records and child MapSubstream pointers into the QuadKey cell stream (or clears st.pending on cell_cancelled)."]
+    [definition [👥 [cancelled] 🔍
+                 [🗑️ [prefix] 🔍 🎁 [pending] 🔀 🔗 unassign]
+                 [[[st 2️⃣] [ev 1️⃣]] 🎒 association
+                  👥 [st] 🔍 over [ev prefix] 🔍 map-register-cell-meta
+                  👥 [map-ensure-cell-pipe] 🪄
+                  [meta pipe st] label 🔗
+                  👥 [meta children] 🔍
                   [over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
-                  👥 [ev prefix] 🔍 🎁 [st pending] 🔀 🔗 unassign]
-                 [] ↔️
-                 [st] 🔍]]]]
+                  👥 [ev tiles] 🔍
+                  [map-build-tile-node over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                  👥 [ev revalidated] 🔍
+                  [[fetched_at node] [[blob_complete] unassign [fetched_at] 🔀 assign] 🤹 •🗑️
+                   over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                  👥 [ev is_final] 🔍
+                  [🗑️ 👥 [ev prefix] 🔍 🎁 [st pending] 🔀 🔗 unassign]
+                  [] ↔️
+                  [st] 🔍]
+                 ↔️]]]]
   [map-handle-demand
    [[spec [[[association demand-ev] [association st]] [association]]]
     [doc "Handles an inbound GetHeads peer-demand miss by resolving (and cascading out-of-order descendants of) QuadKey spatial substreams owned by this Map Tiles persona."]
     [definition [[stream_id] 🔍 map-resolve-demand
                  [map-request-cell] 🪜 ▶️]]]]
+  [map-cell-complete?
+   [[spec [[[list tiles] [string prefix]] [boolean]]]
+    [doc "Returns ✅ when tiles already has the full expected tile count (21 for root, 20 for child cells) and every tile blob is complete."]
+    [definition [🔀 📏 zero? [🗑️ 21] [20] ↔️
+                 over 📏 <=
+                 [🗑️ [[blob_complete] 🔍] 💯 ▶️]
+                 [🗑️ 🔳]
+                 ↔️]]]]
+  [map-restore-one-tile-prefix
+   [[spec [[[string prefix] [association st]] [association]]]
+    [doc "Restores a QuadKey cell discovered from existing MapTile rows and re-queues incomplete cells."]
+    [definition [map-register-cell-meta
+                 👥 [stream_id] 🔍 map-query-existing-tiles
+                 [📏 positive?] 🛡️
+                 [🗑️ over [prefix] 🔍 over map-cell-complete?
+                  [🗑️ 🗑️ map-ensure-cell-pipe 🗑️]
+                  [🗑️ 👥 [prefix] 🔍 [map-ensure-cell-pipe 🗑️] 🪄
+                   👥 [🎁 [pending] 🔀 🔗 ✅ assign] 🪄
+                   map-request-cell]
+                  ↔️]
+                 [🗑️ 🗑️]
+                 ⚖️ ▶️]]]]
   [map-restore-warm-cells
    [[spec [[[association st]] [association]]]
-    [doc "Restores previously-materialized MapSubstream cells on Bridge restart so warm tiles are immediately shared without waiting for cold demand."]
+    [doc "Restores previously-materialized MapSubstream and partial MapTile QuadKey cells on Bridge restart so warm tiles and child_sids are immediately live."]
     [definition [[[s? MapSubstream]] [s?] graph-query
                  [[s] 🔍
                   [quadkey_prefix substream_cap]
@@ -1115,7 +1140,15 @@
                   [🗑️ map-register-cell-meta map-ensure-cell-pipe 🗑️]
                   [map-register-cell-meta 🗑️]
                   ↔️]
-                 🪜 ▶️]]]]
+                 🪜 ▶️
+                 [[t? MapTile]] [[qks [collect distinct t?.quadkey]]] graph-query
+                 [📏 positive?] 🛡️
+                 [🗑️ first [qks] 🔍
+                  [[📏 2 <=] 🛡️ [""] [👥 📏 1 - 2 quot 2 * 0 🔀 slice] ⚖️ ▶️] 🚜 ▶️
+                  [👥 📏 2 🔀 2 + 2 range [0 🔀 slice] 🚜 ▶️] 🚜🔗 ▶️ set
+                  [map-restore-one-tile-prefix] 🪜 ▶️]
+                 [🗑️]
+                 ⚖️ ▶️]]]]
   [publish-map-service
    [[spec [[[item opts]] [association]]]
     [doc "Starts the OpenStreetMap QuadKey Map Tiles Bridge service on its dedicated persona (co-hostable alongside publish-flight-service in the same daemon)."]

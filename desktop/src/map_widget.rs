@@ -26,7 +26,7 @@ use subverse_core::ui_model::{
 
 const MIN_MAP_ZOOM: f64 = 1.0;
 
-pub(crate) const MAX_MAP_CONVERGENCE_TICKS: u8 = 25;
+pub(crate) const MAX_MAP_CONVERGENCE_TICKS: u8 = 60;
 pub(crate) static DESKTOP_MAP_CONVERGENCE_TICKS_LEFT: AtomicU8 = AtomicU8::new(0);
 pub(crate) static DESKTOP_MAP_SAW_BLURRY_IN_VIEW: AtomicBool = AtomicBool::new(false);
 

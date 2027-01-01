@@ -510,13 +510,17 @@ impl SubverseDesktop {
                     .map(|_| Message::PollMeshDrawer),
             );
         }
-        let map_converging = crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-            && self.has_visible_map();
+        let ticks_left = crate::map_widget::DESKTOP_MAP_CONVERGENCE_TICKS_LEFT
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let map_converging = ticks_left > 0 && self.has_visible_map();
         if map_converging {
+            let interval_ms = if ticks_left > crate::map_widget::MAX_MAP_CONVERGENCE_TICKS - 6 {
+                450
+            } else {
+                1200
+            };
             subs.push(
-                iced::time::every(std::time::Duration::from_millis(1200))
+                iced::time::every(std::time::Duration::from_millis(interval_ms))
                     .map(|_| Message::MapConvergenceTick),
             );
         }

@@ -612,6 +612,55 @@ fn e2e_cohosted_map_bridge_lazy_quadkey_zoom_mobile_expiry_and_zero_upstream_red
         "Bridge must serve returning clients from its warm local cache with 0 extra upstream HTTP requests!"
     );
 
+    // 6. Fast pinch-zoom stress test: sweep rapidly through z=2 -> 5 -> 8 -> 11 -> 14 -> 16
+    //    (10ms per intermediate frame, bypassing intermediate tile levels) over Washington DC
+    //    (38.8977, -77.0365) on a 1080x1600 mobile viewport and prove z=16 street tiles converge!
+    let dc_lat = 38.8977;
+    let dc_lon = -77.0365;
+    for sweep_z in [2.0, 5.0, 8.0, 11.0, 14.0, 16.0] {
+        let _ = phone.map_viewport_tiles(MapViewportQuery {
+            map_id: "map_fast_zoom_dc".to_string(),
+            center_lat: dc_lat,
+            center_lon: dc_lon,
+            zoom: sweep_z,
+            width_px: 1080,
+            height_px: 1600,
+            tile_publisher: Some(map_persona.clone()),
+            tile_root_stream_id: Some(root_sid.clone()),
+        });
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (dc_tx, dc_ty) = lat_lon_to_tile(dc_lat, dc_lon, 16);
+    let dc_deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let tiles = phone.map_viewport_tiles(MapViewportQuery {
+            map_id: "map_fast_zoom_dc".to_string(),
+            center_lat: dc_lat,
+            center_lon: dc_lon,
+            zoom: 16.0,
+            width_px: 1080,
+            height_px: 1600,
+            tile_publisher: Some(map_persona.clone()),
+            tile_root_stream_id: Some(root_sid.clone()),
+        });
+        let center_sharp = tiles.iter().any(|t| {
+            t.z == 16
+                && t.source_z == 16
+                && t.x == dc_tx
+                && t.y == dc_ty
+                && t.png_bytes.starts_with(b"\x89PNG")
+        });
+        if center_sharp {
+            break;
+        }
+        assert!(
+            Instant::now() < dc_deadline,
+            "timed out waiting for fast-zoomed Washington DC z=16 tile ({dc_tx},{dc_ty}) after rapid z=2..16 sweep!"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     stop_http.store(true, Ordering::Relaxed);
     drop(phone);
     drop(server);

@@ -559,8 +559,8 @@ private fun InteractiveMapViewport(
         needsSharpTiles,
         sharpnessRetry
     ) {
-        if (needsSharpTiles && sharpnessRetry < 25) {
-            delay(1_200L)
+        if (needsSharpTiles && sharpnessRetry < 60) {
+            delay(if (sharpnessRetry < 6) 450L else 1_200L)
             sharpnessRetry++
             meshTick++
         }

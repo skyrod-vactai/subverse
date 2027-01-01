@@ -17,16 +17,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subverse_core::maps::{
-    cell_child_prefixes, cell_stream_key, cell_stream_title, cell_zoom_tiers,
-    derive_map_cell_stream_cap_item, is_valid_cell_prefix, MAX_MAP_ZOOM,
+    cell_ancestor_prefixes, cell_child_prefixes, cell_stream_key, cell_stream_title,
+    cell_zoom_tiers, derive_map_cell_stream_cap_item, is_valid_cell_prefix, MAX_MAP_ZOOM,
 };
 
 pub const DEFAULT_OSM_TILE_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 pub const DEFAULT_MAP_BRIDGE_USER_AGENT: &str =
     "SubverseMapBridge/0.1 (+https://skyrod.me/subverse; P2P spatial tile cache)";
-pub const DEFAULT_OSM_MAX_RPS: f64 = 4.0;
-pub const DEFAULT_BRIDGE_BURST_TILES: f64 = 20.0;
-pub const DEFAULT_BRIDGE_CONCURRENCY: usize = 4;
+pub const DEFAULT_OSM_MAX_RPS: f64 = 8.0;
+pub const DEFAULT_BRIDGE_BURST_TILES: f64 = 40.0;
+pub const DEFAULT_BRIDGE_CONCURRENCY: usize = 6;
+pub const MAX_QUEUED_CELL_FETCHES: usize = 16;
 pub const DEFAULT_BRIDGE_REVALIDATE_DAYS: u64 = 60;
 
 #[derive(Debug, Clone)]
@@ -533,6 +534,31 @@ fn pop_highest_priority_cell(pending_queue: &mut Vec<QueuedCellFetch>) -> Option
     Some(pending_queue.swap_remove(best_idx))
 }
 
+/// Bounds `pending_queue` to `MAX_QUEUED_CELL_FETCHES` by evicting the lowest-priority stale/shallow
+/// transient cells (never evicting root `""`), returning evicted prefixes so `st.pending` can clear them.
+fn prune_low_priority_cells(pending_queue: &mut Vec<QueuedCellFetch>) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let now = Instant::now();
+    while pending_queue.len() > MAX_QUEUED_CELL_FETCHES {
+        let worst_idx_opt = pending_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !q.prefix.is_empty())
+            .min_by_key(|(_, q)| {
+                let is_active_gesture =
+                    now.saturating_duration_since(q.queued_at) < Duration::from_secs(6);
+                (is_active_gesture, q.prefix.len(), q.seq)
+            })
+            .map(|(idx, _)| idx);
+        let Some(worst_idx) = worst_idx_opt else {
+            break;
+        };
+        let dropped = pending_queue.swap_remove(worst_idx);
+        evicted.push(dropped.prefix);
+    }
+    evicted
+}
+
 pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<Item>) {
     let (cmd_sink, cmd_rx) = Handoff::<Item>::unbounded_sink();
     let (event_tx, event_rx_pipe) = make_bounded_handoff(256);
@@ -571,6 +597,16 @@ pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<
                     }
                     while let Ok(more_cmd) = cmd_rx.try_recv() {
                         if !ingest_bridge_cmd(&mut pending_queue, &mut seq_counter, more_cmd) {
+                            return;
+                        }
+                    }
+                    for cancelled_pfx in prune_low_priority_cells(&mut pending_queue) {
+                        let cancel_ev = assoc_pairs(vec![
+                            ("kind", "cell_cancelled".to_string().fit()),
+                            ("prefix", cancelled_pfx.fit()),
+                            ("cancelled", true.fit()),
+                        ]);
+                        if event_tx.send_async(cancel_ev).await.is_err() {
                             return;
                         }
                     }
@@ -693,6 +729,16 @@ pub fn spawn_map_bridge_worker(cfg: MapBridgeConfig) -> (Handoff<Item>, Handoff<
                                     &mut seq_counter,
                                     more_cmd,
                                 ) {
+                                    return;
+                                }
+                            }
+                            for cancelled_pfx in prune_low_priority_cells(&mut pending_queue) {
+                                let cancel_ev = assoc_pairs(vec![
+                                    ("kind", "cell_cancelled".to_string().fit()),
+                                    ("prefix", cancelled_pfx.fit()),
+                                    ("cancelled", true.fit()),
+                                ]);
+                                if event_tx.send_async(cancel_ev).await.is_err() {
                                     return;
                                 }
                             }
@@ -848,6 +894,41 @@ pub static AXIOM_MAP_RESOLVE_DEMAND: Builtin = Builtin {
 /// - When `stream_id` matches `st.sids`, registers its 16 child QuadKey stream IDs in `st.sids`,
 ///   cascades through any buffered descendants in `st.unmatched`, filters/marks `st.pending`,
 ///   and returns `(st' matched_prefixes)`.
+/// Expands up to 2 hops across the deepest unexpanded QuadKey frontier in `sids_map` (`<= 128`
+/// frontier cells per hop) so even if 1–2 intermediate QuadKey levels were bypassed (e.g. a
+/// warm parent already had `has_head == true` on disk so libp2p suppressed `peer-demand` for it,
+/// or a fast zoom jumped across levels), the deeper descendant unlocks immediately.
+fn try_frontier_lookahead(
+    publisher: &str,
+    sids_map: &mut BTreeMap<String, String>,
+    target_sid: &str,
+) -> Option<String> {
+    for _hop in 0..2 {
+        let known_prefixes: HashSet<String> = sids_map.values().cloned().collect();
+        let mut frontier: Vec<String> = known_prefixes
+            .iter()
+            .filter(|p| p.len() < 16 && !known_prefixes.contains(&format!("{p}00")))
+            .cloned()
+            .collect();
+        if frontier.is_empty() {
+            break;
+        }
+        frontier.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        frontier.truncate(128);
+        for fp in frontier {
+            for (child_pfx, _, _) in cell_child_prefixes(&fp) {
+                if let Ok((child_sid, _)) = derive_map_cell_stream_cap_item(publisher, &child_pfx) {
+                    sids_map.insert(child_sid, child_pfx);
+                }
+            }
+        }
+        if let Some(hit) = sids_map.get(target_sid).cloned() {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 pub fn resolve_demanded_prefixes(
     publisher: &str,
     sids_map: &mut BTreeMap<String, String>,
@@ -859,9 +940,13 @@ pub fn resolve_demanded_prefixes(
     if clean_sid.is_empty() {
         return Vec::new();
     }
-    let Some(first_pfx) = sids_map.get(clean_sid).cloned() else {
+    let first_pfx_opt = sids_map
+        .get(clean_sid)
+        .cloned()
+        .or_else(|| try_frontier_lookahead(publisher, sids_map, clean_sid));
+    let Some(first_pfx) = first_pfx_opt else {
         if !unmatched.iter().any(|u| u == clean_sid) {
-            if unmatched.len() >= 256 {
+            if unmatched.len() >= 2048 {
                 unmatched.remove(0);
             }
             unmatched.push(clean_sid.to_string());
@@ -877,12 +962,14 @@ pub fn resolve_demanded_prefixes(
         if !visited.insert(pfx.clone()) {
             continue;
         }
-        if let Ok((own_sid, _)) = derive_map_cell_stream_cap_item(publisher, &pfx) {
-            sids_map.insert(own_sid, pfx.clone());
-        }
-        for (child_pfx, _, _) in cell_child_prefixes(&pfx) {
-            if let Ok((child_sid, _)) = derive_map_cell_stream_cap_item(publisher, &child_pfx) {
-                sids_map.insert(child_sid, child_pfx);
+        for anc in cell_ancestor_prefixes(&pfx) {
+            if let Ok((anc_sid, _)) = derive_map_cell_stream_cap_item(publisher, &anc) {
+                sids_map.insert(anc_sid, anc.clone());
+            }
+            for (child_pfx, _, _) in cell_child_prefixes(&anc) {
+                if let Ok((child_sid, _)) = derive_map_cell_stream_cap_item(publisher, &child_pfx) {
+                    sids_map.insert(child_sid, child_pfx);
+                }
             }
         }
         if pending_set.insert(pfx.clone()) {
@@ -890,8 +977,12 @@ pub fn resolve_demanded_prefixes(
         }
         let mut newly_unlocked: Vec<String> = Vec::new();
         unmatched.retain(|u_sid| {
-            if let Some(unlocked_pfx) = sids_map.get(u_sid) {
-                newly_unlocked.push(unlocked_pfx.clone());
+            let matched_opt = sids_map
+                .get(u_sid)
+                .cloned()
+                .or_else(|| try_frontier_lookahead(publisher, sids_map, u_sid));
+            if let Some(unlocked_pfx) = matched_opt {
+                newly_unlocked.push(unlocked_pfx);
                 false
             } else {
                 true
@@ -1086,17 +1177,22 @@ mod tests {
         let (sid_q4, _) = derive_map_cell_stream_cap_item(publisher, "0320").unwrap();
         let (sid_q6, _) = derive_map_cell_stream_cap_item(publisher, "032010").unwrap();
         let (sid_q8, _) = derive_map_cell_stream_cap_item(publisher, "03201003").unwrap();
+        let (sid_q12, _) = derive_map_cell_stream_cap_item(publisher, "032010031201").unwrap();
 
-        // Simulate random HashMap arrival order: q8, q4, q6 arrive BEFORE q2!
-        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q8).is_empty());
-        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q4).is_empty());
-        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q6).is_empty());
-        assert_eq!(unmatched.len(), 3);
+        // Simulate random HashMap arrival order where q12 (5 hops deep) arrives first -> buffered in unmatched
+        assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q12).is_empty());
+        assert_eq!(unmatched.len(), 1);
 
-        // Now q2 ("03") arrives -> cascades the entire chain ["03", "0320", "032010", "03201003"]!
-        let unlocked = resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q2);
-        assert_eq!(unlocked, vec!["03", "0320", "032010", "03201003"]);
+        // Bypassing BOTH q2 ("03") AND q4 ("0320"), demanding q6 ("032010") directly unlocks via 2-hop frontier lookahead,
+        // AND automatically cascades buffered q12 ("032010031201") even with q8 & q10 completely bypassed!
+        let unlocked = resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q6);
+        assert_eq!(unlocked, vec!["032010", "032010031201"]);
         assert!(unmatched.is_empty());
+
+        // Subsequent demands for q2/q4/q8 also resolve immediately
+        assert_eq!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q2), vec!["03"]);
+        assert_eq!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q4), vec!["0320"]);
+        assert_eq!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q8), vec!["03201003"]);
 
         // Duplicate demands while still pending return empty (zero queue flooding)
         assert!(resolve_demanded_prefixes(publisher, &mut sids_map, &mut unmatched, &mut pending, &sid_q8).is_empty());

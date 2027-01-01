@@ -309,14 +309,19 @@ pub fn auto_fit_bounds_camera(
 // Client-Side Lazy QuadKey Viewport Tile Resolver (`MapTileManager`)
 // ---------------------------------------------------------------------------
 
-const MAX_ACTIVE_CELLS_PER_MAP: usize = 48;
+const MAX_ACTIVE_CELLS_PER_MAP: usize = 96;
+const MAX_VISIBLE_LEAF_CELLS: usize = 16;
 const MAX_CACHED_PNG_TILES: usize = 256;
-const MAX_PARALLEL_TILE_BLOB_SYNCS: usize = 6;
+const MAX_PARALLEL_TILE_BLOB_SYNCS: usize = 8;
+const ZOOM_SETTLE_DEBOUNCE_MS: u64 = 160;
 
 #[derive(Default)]
 struct ViewportCellSubscriptions {
     /// MRU-ordered `(stream_id, cell_prefix)` held via `dynamic_stream_refs` for this `map_id`.
     mru_cells: std::collections::VecDeque<(String, String)>,
+    last_target_z: Option<u8>,
+    zoom_changed_at: Option<Instant>,
+    zoom_seq: u64,
 }
 
 #[derive(Default)]
@@ -441,6 +446,9 @@ impl MapTileManager {
         let min_ty = (((cy_world - half_h_z) / TILE_SIZE_PX).floor() as i64).clamp(0, max_idx) as u32;
         let max_ty = (((cy_world + half_h_z) / TILE_SIZE_PX).floor() as i64).clamp(0, max_idx) as u32;
 
+        let center_tx_f = cx_world / TILE_SIZE_PX - 0.5;
+        let center_ty_f = cy_world / TILE_SIZE_PX - 0.5;
+        let n_f = n as f64;
         let mut visible_coords: Vec<(u32, u32)> = Vec::new();
         for ty in min_ty..=max_ty {
             for tx_i in min_tx_raw..=max_tx_raw {
@@ -448,6 +456,22 @@ impl MapTileManager {
                 visible_coords.push((tx, ty));
             }
         }
+        // Order visible tiles center-outward so center crosshair tiles & blobs render and sync first.
+        visible_coords.sort_by(|&(ax, ay), &(bx, by)| {
+            let adx = {
+                let raw = (ax as f64 - center_tx_f).abs();
+                raw.min(n_f - raw)
+            };
+            let ady = (ay as f64 - center_ty_f).abs();
+            let bdx = {
+                let raw = (bx as f64 - center_tx_f).abs();
+                raw.min(n_f - raw)
+            };
+            let bdy = (by as f64 - center_ty_f).abs();
+            (adx * adx + ady * ady)
+                .partial_cmp(&(bdx * bdx + bdy * bdy))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         // Collect all candidate `(z, x, y)` IDs including ancestors `0..=target_z` for seamless fallback.
         let mut candidate_tile_ids: HashSet<String> = HashSet::new();
@@ -730,38 +754,55 @@ impl MapTileManager {
                         let pfx = owning_cell_prefix(target_z, tx, ty);
                         if !leaf_prefixes.contains(&pfx) {
                             leaf_prefixes.push(pfx);
+                            if leaf_prefixes.len() >= MAX_VISIBLE_LEAF_CELLS {
+                                break;
+                            }
                         }
                     }
-                    // Pipeline the full visible QuadKey ancestor spine (`"" -> q2 -> ... -> leaf`)
-                    // sorted shallow-to-deep so:
-                    //   1. Bridge `map-resolve-demand` unlocks deep street-level cells in 1 RTT
-                    //      and fetches the deepest target cells first.
-                    //   2. `vp.mru_cells` places deepest `leaf` cells at the most-recently-used tail.
-                    let mut candidate_cells: Vec<(usize, String, String, Item)> = Vec::new();
-                    for leaf in &leaf_prefixes {
+                    let any_leaf_unsynced = leaf_prefixes.iter().any(|lp| {
+                        derive_map_cell_stream_cap_item(pub_r, lp)
+                            .ok()
+                            .is_some_and(|(sid, _)| {
+                                local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0
+                            })
+                    });
+                    // Pipeline the unbroken QuadKey ancestor spine (`"" -> q2 -> ... -> leaf`)
+                    // sorted shallow-to-deep (and center-outward within each depth) so:
+                    //   1. Even after a fast multi-level zoom or Bridge restart, no intermediate
+                    //      QuadKey level can ever be bypassed or self-evicted from `vp.mru_cells`.
+                    //   2. `vp.mru_cells` places deepest center `leaf` cells at the MRU tail.
+                    let mut candidate_cells: Vec<(usize, usize, String, String, Item)> = Vec::new();
+                    for (leaf_idx, leaf) in leaf_prefixes.iter().enumerate() {
                         for anc in cell_ancestor_prefixes(leaf) {
                             let Ok((sid, cap_item)) = derive_map_cell_stream_cap_item(pub_r, &anc)
                             else {
                                 break;
                             };
+                            let is_leaf = anc == *leaf;
                             let is_unsynced = local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0;
-                            let is_near_leaf = anc.len() + 2 >= leaf.len();
-                            if (is_unsynced || is_near_leaf || anc.is_empty())
+                            let keep_spine = any_leaf_unsynced && leaf_idx < 4;
+                            if (is_leaf || is_unsynced || keep_spine || anc.is_empty())
                                 && seen_desired.insert(sid.clone())
                             {
-                                candidate_cells.push((anc.len(), anc, sid, cap_item));
+                                candidate_cells.push((anc.len(), leaf_idx, anc, sid, cap_item));
                             }
                         }
                     }
-                    candidate_cells.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    for (_, anc, sid, cap_item) in candidate_cells {
+                    candidate_cells.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    for (_, _, anc, sid, cap_item) in candidate_cells {
                         desired_cells.push((sid, anc, cap_item));
                     }
                 }
             }
         }
 
-        // Reconcile MRU cell subscriptions for `query.map_id` (`<= 24` cells) and schedule follows/unfollows.
+        // Reconcile MRU cell subscriptions for `query.map_id` (`<= 96` cells) with a 160ms
+        // fast-zoom settle debounce so rapid pinch/wheel sweeps through intermediate zooms
+        // do not flood the Bridge or drain its burst token bucket.
         if !desired_cells.is_empty() {
             let map_key = if query.map_id.trim().is_empty() {
                 "default_map".to_string()
@@ -770,7 +811,11 @@ impl MapTileManager {
             };
             let mut newly_acquired_caps: Vec<(String, Item)> = Vec::new();
             let mut evicted_sids: Vec<String> = Vec::new();
+            let mut schedule_settle_wakeup: Option<u64> = None;
             let now_inst = Instant::now();
+            let any_desired_unsynced = desired_cells.iter().any(|(sid, pfx, _)| {
+                pfx != "__root__" && local_tree_sizes.get(sid).copied().unwrap_or(0) == 0
+            });
             {
                 let mut mg = self.inner.lock().unwrap();
                 let MapTileManagerInner {
@@ -778,43 +823,106 @@ impl MapTileManager {
                     ref mut last_follow_at,
                     ..
                 } = *mg;
-                let vp = viewports.entry(map_key).or_default();
-                for (sid, pfx, cap_item) in desired_cells {
-                    if pfx == "__root__" {
-                        let due = last_follow_at
-                            .get(&sid)
-                            .is_none_or(|t| now_inst.duration_since(*t) >= Duration::from_secs(2));
-                        if due {
-                            last_follow_at.insert(sid.clone(), now_inst);
-                            newly_acquired_caps.push((String::new(), cap_item));
-                        }
-                        continue;
+                let vp = viewports.entry(map_key.clone()).or_default();
+                let defer_for_fast_zoom = match vp.last_target_z {
+                    None => {
+                        vp.last_target_z = Some(target_z);
+                        vp.zoom_changed_at = None;
+                        false
                     }
-                    if let Some(pos) = vp.mru_cells.iter().position(|(s, _)| s == &sid) {
-                        let existing = vp.mru_cells.remove(pos).unwrap();
-                        vp.mru_cells.push_back(existing);
-                        // If local_tree_size == 0 (e.g. cold demand in progress or after GC eviction),
-                        // retry follow at most every 2s so we don't spam WatchStream on 60fps UI frames.
-                        if local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0 {
+                    Some(prev_z) if prev_z != target_z => {
+                        vp.last_target_z = Some(target_z);
+                        vp.zoom_changed_at = Some(now_inst);
+                        vp.zoom_seq = vp.zoom_seq.wrapping_add(1);
+                        schedule_settle_wakeup = Some(vp.zoom_seq);
+                        true
+                    }
+                    Some(_) => vp.zoom_changed_at.is_some_and(|t| {
+                        now_inst.duration_since(t) < Duration::from_millis(ZOOM_SETTLE_DEBOUNCE_MS)
+                    }),
+                };
+
+                if !defer_for_fast_zoom {
+                    vp.zoom_changed_at = None;
+                    for (sid, pfx, cap_item) in desired_cells {
+                        if pfx == "__root__" {
                             let due = last_follow_at.get(&sid).is_none_or(|t| {
                                 now_inst.duration_since(*t) >= Duration::from_secs(2)
                             });
                             if due {
-                                last_follow_at.insert(sid, now_inst);
+                                last_follow_at.insert(sid.clone(), now_inst);
                                 newly_acquired_caps.push((String::new(), cap_item));
                             }
+                            continue;
                         }
-                    } else {
-                        vp.mru_cells.push_back((sid.clone(), pfx));
-                        last_follow_at.insert(sid.clone(), now_inst);
-                        newly_acquired_caps.push((sid, cap_item));
+                        if let Some(pos) = vp.mru_cells.iter().position(|(s, _)| s == &sid) {
+                            let existing = vp.mru_cells.remove(pos).unwrap();
+                            vp.mru_cells.push_back(existing);
+                            let is_unsynced =
+                                local_tree_sizes.get(&sid).copied().unwrap_or(0) == 0;
+                            if is_unsynced || any_desired_unsynced {
+                                let retry_iv = if is_unsynced {
+                                    Duration::from_secs(2)
+                                } else {
+                                    Duration::from_secs(5)
+                                };
+                                let due = last_follow_at
+                                    .get(&sid)
+                                    .is_none_or(|t| now_inst.duration_since(*t) >= retry_iv);
+                                if due {
+                                    last_follow_at.insert(sid, now_inst);
+                                    newly_acquired_caps.push((String::new(), cap_item));
+                                }
+                            }
+                        } else {
+                            vp.mru_cells.push_back((sid.clone(), pfx));
+                            last_follow_at.insert(sid.clone(), now_inst);
+                            newly_acquired_caps.push((sid, cap_item));
+                        }
+                    }
+                    while vp.mru_cells.len() > MAX_ACTIVE_CELLS_PER_MAP {
+                        if let Some((old_sid, _)) = vp.mru_cells.pop_front() {
+                            last_follow_at.remove(&old_sid);
+                            evicted_sids.push(old_sid);
+                        }
                     }
                 }
-                while vp.mru_cells.len() > MAX_ACTIVE_CELLS_PER_MAP {
-                    if let Some((old_sid, _)) = vp.mru_cells.pop_front() {
-                        last_follow_at.remove(&old_sid);
-                        evicted_sids.push(old_sid);
-                    }
+            }
+
+            if let Some(seq_snap) = schedule_settle_wakeup {
+                let (weak_opt, fg_wid) = {
+                    let sg = node.inner.lock().unwrap();
+                    (sg.self_ref.clone(), sg.active_foreground_weave.clone())
+                };
+                if let Some(weak) = weak_opt {
+                    let map_key_c = map_key.clone();
+                    TOKIO_RT.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(ZOOM_SETTLE_DEBOUNCE_MS + 15))
+                            .await;
+                        let Some(node_live) = weak.upgrade() else {
+                            return;
+                        };
+                        let settled = if let Ok(mut mg) = node_live.map_tiles.inner.lock() {
+                            if let Some(vp) = mg.viewports.get_mut(&map_key_c) {
+                                if vp.zoom_seq == seq_snap {
+                                    vp.zoom_changed_at = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if settled {
+                            let wid = fg_wid.unwrap_or_else(|| "map_tiles".to_string());
+                            node_live
+                                .host
+                                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                        }
+                    });
                 }
             }
 

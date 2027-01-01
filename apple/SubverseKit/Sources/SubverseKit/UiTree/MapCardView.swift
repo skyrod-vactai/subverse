@@ -387,8 +387,9 @@ struct MapCardView: View {
             }
             .task(id: "\(mapId):\(centerLat):\(centerLon):\(Int(zoom.rounded())):\(needsSharpTiles)") {
                 guard needsSharpTiles else { return }
-                for _ in 0..<25 {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                for tick in 0..<60 {
+                    let ns: UInt64 = tick < 6 ? 450_000_000 : 1_200_000_000
+                    try? await Task.sleep(nanoseconds: ns)
                     if Task.isCancelled || !needsSharpTiles { return }
                     convergenceTick &+= 1
                 }
