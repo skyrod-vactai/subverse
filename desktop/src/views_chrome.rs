@@ -312,6 +312,7 @@ impl SubverseDesktop {
         UiRenderCtx {
             node: &self.node,
             mode_overrides: &self.collection_modes,
+            map_states: &self.map_states,
             active_audio: self.audio_player.active_view(),
             audio_speed: self.audio_player.playback_speed(),
             doc_scope,

@@ -237,6 +237,62 @@ pub enum MdBlock {
     Rule,
 }
 
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiMapPoint {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiMapTrack {
+    pub track_id: String,
+    pub color_hex: Option<String>,
+    pub points: Vec<UiMapPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiMapMarker {
+    pub marker_id: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub icon: String,
+    pub color_hex: Option<String>,
+    pub heading_deg: Option<f64>,
+    pub title: String,
+    pub subtitle: String,
+    pub summary_markdown: String,
+    pub doc_node: Option<u32>,
+    pub citation_target: Option<String>,
+    pub item_handle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MapViewportQuery {
+    pub map_id: String,
+    pub center_lat: f64,
+    pub center_lon: f64,
+    pub zoom: f64,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub tile_publisher: Option<String>,
+    pub tile_root_stream_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MapRenderedTile {
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+    pub source_z: u8,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub uv_min_x: f32,
+    pub uv_min_y: f32,
+    pub uv_max_x: f32,
+    pub uv_max_y: f32,
+    pub png_bytes: Vec<u8>,
+}
+
 /// Fixed native leaf primitives + smart structural containers (`AssociationCard` & `CollectionView`).
 /// Child references are arena indices into `UiTree.nodes` so arbitrary nesting crosses FFI cleanly.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -406,6 +462,17 @@ pub enum UiKind {
         value: f64,
         detail: String,
         tone: String,
+    },
+    Map {
+        map_id: String,
+        title: String,
+        initial_center_lat: f64,
+        initial_center_lon: f64,
+        initial_zoom: f64,
+        tile_publisher: Option<String>,
+        tile_root_stream_id: Option<String>,
+        markers: Vec<UiMapMarker>,
+        tracks: Vec<UiMapTrack>,
     },
 }
 

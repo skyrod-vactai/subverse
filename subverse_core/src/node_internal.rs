@@ -723,6 +723,7 @@ impl SubverseNode {
             node_cap_assoc: None,
             weave_node_cap_assoc: None,
             node_actor_aborts: Vec::new(),
+            dynamic_stream_refs: HashMap::new(),
         };
 
         let mut pending_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
@@ -922,6 +923,7 @@ impl SubverseNode {
             host,
             state_hub,
             os_pim_hub: Arc::new(OsPimHub::new()),
+            map_tiles: maps::MapTileManager::new(),
             keys: std::sync::RwLock::new(keys),
             app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(any(
                 target_os = "android",
@@ -1689,10 +1691,12 @@ impl Drop for SubverseNode {
                 for (_sid, ah) in std::mem::take(&mut w.watched_inputs) {
                     ah.abort();
                 }
+                let _ = w.dyn_ctl.abort_all_tasks();
                 if let Some(Item::Task(t)) = w.task_handle.take() {
                     t.halt();
                 }
             }
+            guard.dynamic_stream_refs.clear();
             let peer_assoc = guard.peer_assoc.clone();
             TOKIO_RT.spawn(async move {
                 let _ = kcats_p2p::peer_stop(peer_assoc).into_future().await;

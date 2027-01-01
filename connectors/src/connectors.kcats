@@ -6,6 +6,10 @@
                      [doc "Prepares a MediaWiki XML/multistream dump into 64-KiB CAS blob packs and streams title-sharded bucket/prefix descriptors."]]]
  [wikipedia-cleanup [[spec [[[string work-dir]] [boolean]]]
                      [doc "Removes a temporary subverse_wiki_work_* build directory after CAS blob ingestion."]]]
+ [map-cell-meta [[spec [[[association spec]] [association]]]
+                 [doc "Computes deterministic QuadKey cell stream metadata (stream_key, title, stream_id, stream_cap, 16 MapSubstream children, and child_sids) for [[publisher \"<root>\"] [prefix \"<quadkey>\"]]."]]]
+ [map-bridge-start [[spec [[[item opts]] [association]]]
+                    [doc "Starts the background OpenStreetMap / .mbtiles tile fetcher worker (<= 2 req/s token bucket + 60-day ETag/304 conditional revalidation) and returns [[cmd <sender>] [events <receiver>]]."]]]
   [open-shard-stream [[spec [[[string shard] [sized opts]] [pipe]]]
                       [doc "Idempotently opens or resumes a single unencrypted batched shard stream for (opts, shard)."]
                       [definition [[[title-prefix stream-prefix] [["dataset" or] 🪄 under or pair] 🤹 •🗑️ [1️⃣ 2️⃣] #️⃣⛏️] 🪄
@@ -737,13 +741,26 @@
     [doc "Idempotently opens an unencrypted public shared stream for flight status or location tracks."]
     [definition [[[key 2️⃣] [title 1️⃣] [encrypted 🔳] [batch-size 1] [skip-unchanged ✅] [share ✅] [provide ✅]] 🎒
                  node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
+  [persona-open-public-stream
+   [[spec [[[string title] [string key] [string persona]] [pipe]]]
+    [doc "Idempotently opens an unencrypted public shared stream owned and signed by an explicit persona root address."]
+    [definition [[[persona 3️⃣] [key 2️⃣] [title 1️⃣] [encrypted 🔳] [batch-size 1] [skip-unchanged ✅] [share ✅] [provide ✅]] 🎒
+                 node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
+  [persona-send-weave
+   [[spec [[[item payload] [string wid] [string persona]] 🔳]]
+    [doc "Sends payload to a target weave ID under an explicit persona root address (swallowing transient errors)."]
+    [definition [[[[persona 3️⃣] [weave_id 2️⃣] [payload 1️⃣]] 🎒 association
+                  node [weaves send] 🔍 🔀 ask 📤 •🗑️ 🗑️]
+                 [emit "[persona-send-weave exception] " 🔀 🔗 print 🗑️ 🗑️ 🗑️]
+                 🩹 ▶️]]]]
   [flight-ctx-ensure-pipe
    [[spec [[[string key] [string title] [association ctx]] [pipe association]]]
     [doc "Looks up or opens a cached flight stream pipe by key inside ctx.st.pipes, returning (ctx' pipe)."]
     [definition [[[ctx 3️⃣] [title 2️⃣] [key 1️⃣]] 🎒 association
                  👥 [ctx st pipes] 🔍 over [key] 🔍 🎁 🔍
                  [🔀 [ctx] 🔍 🔀]
-                 [👥 [title key] [flight-open-public-stream] 🤹 •🗑️ [pipe] 🔀 assign
+                 [👥 [title] 🔍 over [key] 🔍 [👥 [ctx st my_root] 🔍] •🪄 🔀 persona-open-public-stream
+                  [pipe] 🔀 assign
                   [pipe key ctx]
                   [[🎁 [st pipes] 🔀 🔗] 🪄 👥 [assign] 🪄 pair]
                   🤹 •🗑️ 🍫]
@@ -793,9 +810,9 @@
     [definition [[[st 2️⃣] [ev 1️⃣]] 🎒 association
                  👥 [ev kind] 🔍 "reply" =
                  [🗑️
-                  👥 [ev] 🔍 [notify? text weave_id]
-                  [[[type "ReplyText"] [text 2️⃣] [notify 1️⃣] [no_branch? ✅]] 🎒 association flight-send-weave 🔳]
-                  🤹 •🗑️ 🗑️
+                  👥 [st my_root] 🔍 over [ev] 🔍 [notify? text weave_id]
+                  [[[type "ReplyText"] [text 2️⃣] [notify 1️⃣] [no_branch? ✅]] 🎒 association pair]
+                  🤹 •🗑️ 🍫 persona-send-weave
                   [st] 🔍]
                  [👥 [ev kind] 🔍 "flight_update" =
                   [🗑️
@@ -847,13 +864,15 @@
                    🤹 •🗑️
                    [item_ref] 🔀 assign
                    👥 [ev followers] 🔍
-                   [over [card_ready] 🔍 over 🔀 flight-send-weave
-                    over [item_ref] 🔍
-                    [[wid 2️⃣] [ref 1️⃣]] 🎒 association
-                    over [ev alert_texts] 🔍
-                    [over [ref] 🔍
-                     [[type "ReplyText"] [text 2️⃣] [notify ✅] [no_branch? ✅] [responds_to 1️⃣]] 🎒 association
-                     over [wid] 🔍 🔀 flight-send-weave] 🪜 ▶️
+                   [[[wid 1️⃣]] 🎒 association over 🔗
+                    👥 [card_ready wid st] [[[my_root] 🔍] •🪄 persona-send-weave 🔳] 🤹 •🗑️ 🗑️
+                    👥 [ev alert_texts] 🔍
+                    [[[txt 1️⃣]] 🎒 association over 🔗
+                     [item_ref txt wid st]
+                     [[[my_root] 🔍] ••🪄
+                      [[type "ReplyText"] [text 2️⃣] [notify ✅] [no_branch? ✅] [responds_to 1️⃣]] 🎒 association
+                      persona-send-weave 🔳]
+                     🤹 •🗑️ 🗑️] 🪜 ▶️
                     🗑️] 🪜 ▶️
                    [st] 🔍]
                   [[st] 🔍]
@@ -874,38 +893,250 @@
                  ;; so all Flight Status stream writes run under the Flight Status persona's writer scope.
                  [ [[opts 3️⃣] [my_root 2️⃣] [ready_tx 1️⃣]] 🎒 association ] 🪄
                  ;; Stack: ( boot_assoc ready_rx )
-                 [ ["flights:catalog" "Flight Status Catalog" flight-open-public-stream
-                    [catalog_pipe] 🔀 assign
-                    👥 [catalog_pipe] 🔍 stream-cap
-                    [catalog_cap] 🔀 assign
-                    node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️
-                    flight-status-module 📮
-                    over [catalog_cap] 🔍 [[catalog-cap 1️⃣]] 🎒 association flights-weave 📮
-                    🗑️
-                    ;; Stack: ( st )
-                    👥 [opts] 🔍 flight-tracker-start [tracker] 🔀 assign
-                    👥 [tracker cmd] 🔍 [cmd] 🔀 assign
-                    👥 [tracker events] 🔍 [events] 🔀 assign
-                    graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] graph-watch
-                    [msg_watch] 🔀 assign
-                    [pipes] 🔳 association assign
-                    [running] ✅ assign
-                    👥 [catalog_cap my_root]
-                    [[[type FlightServiceStarted] [persona 2️⃣] [catalog 1️⃣] [job "flight-status-service"]] 🎒 association]
-                    🤹 •🗑️
-                    over [ready_tx] 🔍 🔀 📮 🗑️
-                    [[[running] 🔍] 🛡️]
-                    [🗑️
-                     [👥 [events msg_watch] [pair] 🤹 •🗑️ attend
-                      [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
-                      [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-tracker-event] ↔️]
-                      [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-incoming-msg] ↔️]
-                      ↔️]
-                     [emit "[flight-service error] " 🔀 🔗 print]
+                 [ 👥 [my_root] 🔍 🔀
+                    [[👥 [my_root] 🔍 "flights:catalog" "Flight Status Catalog" persona-open-public-stream
+                      [catalog_pipe] 🔀 assign
+                      👥 [catalog_pipe] 🔍 stream-cap
+                      [catalog_cap] 🔀 assign
+                      👥 [my_root] 🔍 [[role "public"] [persona 1️⃣]] 🎒 association
+                      node [streams open] 🔍 🔀 ask 📤 •🗑️
+                      flight-status-module 📮
+                      over [catalog_cap] 🔍 [[catalog-cap 1️⃣]] 🎒 association flights-weave 📮
+                      🗑️
+                      ;; Stack: ( st )
+                      👥 [opts] 🔍 flight-tracker-start [tracker] 🔀 assign
+                      👥 [tracker cmd] 🔍 [cmd] 🔀 assign
+                      👥 [tracker events] 🔍 [events] 🔀 assign
+                      graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] graph-watch
+                      [msg_watch] 🔀 assign
+                      [pipes] 🔳 association assign
+                      [running] ✅ assign
+                      👥 [catalog_cap my_root]
+                      [[[type FlightServiceStarted] [persona 2️⃣] [catalog 1️⃣] [job "flight-status-service"]] 🎒 association]
+                      🤹 •🗑️
+                      over [ready_tx] 🔍 🔀 📮 🗑️
+                      [[[running] 🔍] 🛡️]
+                      [🗑️
+                       [👥 [events msg_watch] [pair] 🤹 •🗑️ attend
+                        [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
+                        [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-tracker-event] ↔️]
+                        [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-incoming-msg] ↔️]
+                        ↔️]
+                       [emit "[flight-service error] " 🔀 🔗 print]
+                       🩹 ▶️]
+                      ⏳ ▶️ 🗑️]
+                     [emit "[flight-service boot error] " 🔀 🔗 print over [ready_tx] 🔍 🔳 📮 🗑️ 🗑️]
                      🩹 ▶️]
-                    ⏳ ▶️ 🗑️]
-                   pair [▶️] 🔗
-                   "flight-status-service"
-                   [[name 1️⃣] [program 2️⃣]] 🎒 association
-                   node [weaves jobs start] 🔍 🔀 ask 📤 •🗑️ 🗑️ ] 🪄
+                    pair [▶️] 🔗
+                    "flight-status-service"
+                    [[persona 3️⃣] [name 1️⃣] [program 2️⃣]] 🎒 association
+                    node [weaves jobs start] 🔍 🔀 ask 📤 •🗑️ 🗑️ ] 🪄
+                 📤 •🗑️]]]]
+  [ensure-map-persona
+   [[spec [[[item opts]] [association]]]
+    [doc "Idempotently creates or activates the dedicated Map Tiles persona on this node (by optional [persona-address] or [persona-name]) and returns its Persona association."]
+    [definition [👥 [[persona-address persona_address] [or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
+                 [📏 positive?] 🛡️
+                 [🗑️ 🔀 [[persona-name persona_name name] [or or "Map Tiles" or] 🤹 •🗑️] [🗑️ 🗑️ "Map Tiles"] 🩹 ▶️
+                  🔀 node [personas act-as] 🔍 🔀 ask 📤 •🗑️ 🗑️
+                  [[name 1️⃣]
+                   [bio "OpenStreetMap raster tiles over a lazy QuadKey spatial stream tree."]] 🎒 association
+                  node [personas profile] 🔍 🔀 ask 📤 •🗑️]
+                 [🗑️ [[persona-name persona_name name] [or or "Map Tiles" or] 🤹 •🗑️] [🗑️ 🗑️ "Map Tiles"] 🩹 ▶️
+                  👥 node [personas list] 🔍 🔳 ask liberator collect •🗑️
+                  🔀 [[label display_name] [or "" or] 🤹 •🗑️ 1️⃣ =] 🎒 🧲 ▶️
+                  [📏 positive?] 🛡️
+                  [🗑️ first •🗑️ [address] 🔍 node [personas act-as] 🔍 🔀 ask 📤 •🗑️]
+                  [🗑️
+                   [[name 1️⃣]
+                    [icon "🗺️"]
+                    [bio "OpenStreetMap raster tiles over a lazy QuadKey spatial stream tree."]] 🎒 association
+                   node [personas new] 🔍 🔀 ask 📤 •🗑️]
+                  ⚖️ ▶️]
+                 ⚖️ ▶️]]]]
+  [world-map-weave
+   [[spec [[[item opts]] [association]]]
+    [doc "Builds an interactive World Map [type Weave] backed by a Map Tiles publisher root and maps:root stream capability."]
+    [definition [[[id] 🔍] 🛡️ [🗑️ [[root-cap 1️⃣]] 🎒 association] when ▶️
+                 [root-cap] [] 🤹
+                 [[publisher tile-publisher] [or "" or] 🤹] 🪄
+                 [[title] ["World Map" or] 🤹] •🪄
+                 [[root-cap [1️⃣ association]] [pub-root [2️⃣]] [map-title [3️⃣]]] 🎒
+                 [[[is-clear?
+                    [[string?] 🛡️
+                     [🗑️ ["clear" "reset"] 🔀 contains?]
+                     [[[content text] [or "" or] 🤹 •🗑️ ["clear" "reset"] 🔀 contains?] [🗑️ 🗑️ 🔳] 🩹 ▶️]
+                     ⚖️ ▶️]]
+                   [apply-map-input
+                    [[is-clear?] 🛡️
+                     [🗑️ 🗑️ 🗑️ 🔳]
+                     [[👥 [type] 🔍] [🗑️ 🔳] 🩹 ▶️
+                      [🗑️ 📮]
+                      [[list?] 🛡️ [🗑️ 🔗] [📮] ⚖️ ▶️]
+                      ↔️]
+                     ⚖️ ▶️]]
+                   [emit-map
+                    [over over
+                     map-title pub-root root-cap
+                     [[id "map_world"]
+                      [type Map]
+                      [name 3️⃣]
+                      [title 3️⃣]
+                      [replace ✅]
+                      [replace_key "map_world"]
+                      [notify 🔳]
+                      [tile_publisher 2️⃣]
+                      [tile_stream 1️⃣]
+                      [items 4️⃣]] 🎒 association
+                     📮 🗑️]]]
+                  [👥 [display] 🔍 🔀 [local-input] 🔍
+                   [🔳 emit-map] 🪄
+                   [📤] [🔀 [apply-map-input emit-map] 🪄] ⏳ ▶️
+                   🗑️ 🗑️ 🗑️]]
+                 pair [let ▶️] 🔗
+                 [[root-cap icon title id]
+                  [["🗺️" or] 🪄 ["World Map" or] •🪄 ["weave_world_map" or] ••🪄
+                   [[id 4️⃣] [type Weave] [name 3️⃣] [title 3️⃣] [icon 2️⃣] [local-input? ✅] [inputs [1️⃣]]] 🎒 association]
+                  🤹 •🗑️] 🪄
+                 [program] 🔀 assign]]]]
+  [map-register-cell-meta
+   [[spec [[[string prefix] [association st]] [association association]]]
+    [doc "Computes map-cell-meta for (st.my_root, prefix), merges child_sids + stream_id into st.sids, and returns (st' meta)."]
+    [definition [over [my_root] 🔍 🔀
+                 [[publisher 2️⃣] [prefix 1️⃣]] 🎒 association map-cell-meta
+                 [prefix stream_id child_sids] [[🎁] 🪄 assign] 🤹
+                 [over [sids] 🔍] 🪄 🔗 🔀 [[sids] 🔀 assign] 🪄]]]]
+  [map-ensure-cell-pipe
+   [[spec [[[association meta] [association st]] [pipe association]]]
+    [doc "Looks up or opens a cached QuadKey spatial stream pipe inside st.pipes, returning (st' pipe)."]
+    [definition [[[st 2️⃣] [meta 1️⃣]] 🎒 association
+                 👥 [st pipes] 🔍 over [meta stream_key] 🔍 🎁 🔍
+                 [🔀 [st] 🔍 🔀]
+                 [👥 [meta title] 🔍 over [meta stream_key] 🔍 [👥 [st my_root] 🔍] •🪄 🔀 persona-open-public-stream
+                  [pipe] 🔀 assign
+                  [pipe meta st]
+                  [[[stream_key] 🔍 🎁 [pipes] 🔀 🔗] 🪄 👥 [assign] 🪄 pair]
+                  🤹 •🗑️ 🍫]
+                 ↔️]]]]
+  [map-query-existing-tiles
+   [[spec [[[string stream-id]] [list]]]
+    [doc "Queries existing MapTile rows in stream-id and annotates each with [blob_complete bool]."]
+    [definition [[[n? MapTile [[_stream_id 1️⃣]]]] 🎒 [n?] graph-query
+                 [[n] 🔍
+                  [👥 [blob_ref] 🔍 blob-info [complete] 🔍] [🗑️ 🔳] 🩹 ▶️
+                  [🗑️ ✅] [🔳] ↔️
+                  [blob_complete] 🔀 assign]
+                 🚜 ▶️]]]]
+  [map-request-cell
+   [[spec [[[string prefix] [association st]] [association]]]
+    [doc "Registers QuadKey cell metadata in st.sids, ensures warm streams are shared, and queues fetch_cell on the Map Tiles worker."]
+    [definition [map-register-cell-meta
+                 👥 [stream_id] 🔍 map-query-existing-tiles
+                 [📏 positive?] 🛡️ [🗑️ •👥 [map-ensure-cell-pipe 🗑️] •🪄] when ▶️
+                 🔀 [prefix] 🔍
+                 [[kind "fetch_cell"] [prefix 1️⃣] [existing 2️⃣]] 🎒 association
+                 [👥 [cmd] 🔍] 🪄 📮 🗑️]]]]
+  [map-build-tile-node
+   [[spec [[[association raw-tile]] [association]]]
+    [doc "Ingests raw raster tile bytes into the unencrypted CAS BlobStore, announces the blob on libp2p, and builds a MapTile record."]
+    [definition [[filename mime_type bytes]
+                 [[[encrypted 🔳] [chunk-size 65536] [mime-type 2️⃣] [filename 1️⃣]] 🎒
+                  blob-put
+                  👥 node [peer] 🔍 🔀 blob-share 🗑️]
+                 🤹
+                 [blob_ref] 🔀 assign
+                 [bytes] unassign [mime_type] unassign [filename] unassign
+                 👥 [blob_ref merkle_root] 🔍 [merkle_root] 🔀 assign
+                 [type] "MapTile" assign]]]]
+  [map-apply-cell-tier
+   [[spec [[[association ev] [association st]] [association]]]
+    [doc "Writes a progressive tier of fetched/revalidated MapTile records (and final 16 child MapSubstream pointers) into the QuadKey cell stream."]
+    [definition [[[st 2️⃣] [ev 1️⃣]] 🎒 association
+                 👥 [st] 🔍 over [ev prefix] 🔍 map-register-cell-meta
+                 👥 [map-ensure-cell-pipe] 🪄
+                 [meta pipe st] label 🔗
+                 👥 [ev tiles] 🔍
+                 [map-build-tile-node over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                 👥 [ev revalidated] 🔍
+                 [[fetched_at node] [[blob_complete] unassign [fetched_at] 🔀 assign] 🤹 •🗑️
+                  over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                 👥 [ev is_final] 🔍
+                 [🗑️ 👥 [meta children] 🔍
+                  [over [pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️]
+                 [] ↔️
+                 [st] 🔍]]]]
+  [map-handle-demand
+   [[spec [[[association demand-ev] [association st]] [association]]]
+    [doc "Handles an inbound GetHeads peer-demand miss by lazily materializing the matching QuadKey spatial substream if owned by this Map Tiles persona."]
+    [definition [over [sids] 🔍 🔀 [stream_id] 🔍 🎁 🔍
+                 [string?] 🛡️
+                 [🗑️ map-request-cell]
+                 [🗑️]
+                 ⚖️ ▶️]]]]
+  [map-restore-warm-cells
+   [[spec [[[association st]] [association]]]
+    [doc "Restores previously-materialized MapSubstream cells on Bridge restart so warm tiles are immediately shared without waiting for cold demand."]
+    [definition [[[s? MapSubstream]] [s?] graph-query
+                 [[s] 🔍
+                  [quadkey_prefix substream_cap]
+                  [[[id] 🔍 [[t? MapTile [[_stream_id 1️⃣]]] [limit 1]] 🎒 [t?] graph-query 📏 positive?] 🪄
+                   🔀 pair]
+                  🤹 •🗑️ 🍫
+                  [🗑️ map-register-cell-meta map-ensure-cell-pipe 🗑️]
+                  [map-register-cell-meta 🗑️]
+                  ↔️]
+                 🪜 ▶️]]]]
+  [publish-map-service
+   [[spec [[[item opts]] [association]]]
+    [doc "Starts the OpenStreetMap QuadKey Map Tiles Bridge service on its dedicated persona (co-hostable alongside publish-flight-service in the same daemon)."]
+    [definition [[🔳 =] 🛡️ [🗑️ 🔳 association] when ▶️
+                 👥 [[use-current-persona?] 🔍] [🗑️ 🔳] 🩹 ▶️
+                 [🗑️ node [personas current] 🔍 🔳 ask 📤 •🗑️]
+                 [👥 ensure-map-persona]
+                 ↔️
+                 [address] 🔍
+                 handoff 👥 receiver [sender] 🪄
+                 [ [[opts 3️⃣] [my_root 2️⃣] [ready_tx 1️⃣]] 🎒 association ] 🪄
+                 [ 👥 [my_root] 🔍 🔀
+                    [[ [pipes] 🔳 association assign
+                       [sids] 🔳 association assign
+                       [running] ✅ assign
+                       👥 [opts] 🔍 map-bridge-start [bridge] 🔀 assign
+                       👥 [bridge cmd] 🔍 [cmd] 🔀 assign
+                       👥 [bridge events] 🔍 [events] 🔀 assign
+                       👥 [events] 🔍 pipe-info [endpoint handoff] 🔍 [events_id] 🔀 assign
+                       node [peer] 🔍 peer-demand [demand] 🔀 assign
+                       ;; Seed maps:root stream & publish World Map weave to Map Tiles public profile
+                       "" map-register-cell-meta
+                       👥 [map-ensure-cell-pipe 🗑️] 🪄
+                       [stream_cap] 🔍 [root_cap] 🔀 assign
+                       👥 [root_cap my_root]
+                       [[[publisher 2️⃣] [root-cap 1️⃣]] 🎒 association world-map-weave]
+                       🤹 •🗑️
+                       over [my_root] 🔍 [[role "public"] [persona 1️⃣]] 🎒 association
+                       node [streams open] 🔍 🔀 ask 📤 •🗑️
+                       🔀 📮 🗑️
+                       ;; Restore any previously-materialized QuadKey substreams on disk & queue maps:root fetch/revalidation
+                       map-restore-warm-cells
+                       "" map-request-cell
+                       👥 [root_cap my_root]
+                       [[[type MapServiceStarted] [persona 2️⃣] [root_stream 1️⃣] [job "map-tiles-service"]] 🎒 association]
+                       🤹 •🗑️
+                       over [ready_tx] 🔍 🔀 📮 🗑️
+                       [[[running] 🔍] 🛡️]
+                       [🗑️
+                        [👥 [events demand] [pair] 🤹 •🗑️ attend
+                         [first pipe-info [endpoint handoff] 🔍 over [events_id] 🔍 =] 🛡️ ▶️
+                         [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [map-apply-cell-tier] ↔️]
+                         [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [map-handle-demand] ↔️]
+                         ↔️]
+                        [emit "[map-service error] " 🔀 🔗 print]
+                        🩹 ▶️]
+                       ⏳ ▶️ 🗑️]
+                     [emit "[map-service boot error] " 🔀 🔗 print over [ready_tx] 🔍 🔳 📮 🗑️ 🗑️]
+                     🩹 ▶️]
+                    pair [▶️] 🔗
+                    "map-tiles-service"
+                    [[persona 3️⃣] [name 1️⃣] [program 2️⃣]] 🎒 association
+                    node [weaves jobs start] 🔍 🔀 ask 📤 •🗑️ 🗑️ ] 🪄
                  📤 •🗑️]]]]]

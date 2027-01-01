@@ -1095,3 +1095,71 @@ Subverse never renders raw or truncated cryptographic root IDs as human-readable
   - When introducing two contacts, Subverse compares your `"contacts"` assertions (`_asserter == you`) against each contact's self-asserted public `SubverseIdentity` (`_asserter == subject`).
   - If there are **no conflicts**, introductions send immediately without extra prompts.
   - If any field you asserted differs from their public field (including when their public field is blank), a conflict chooser appears for **only the conflicting fields**, defaulting every field to **Public** (even if blank) unless you explicitly select **My Overlay**.
+
+---
+
+## Interactive Map Component (`Map` / `map-card`), QuadKey Spatial Streams & Weave Control Points
+
+### 1. Plotting Places, Custom Marker Icons & Tracks (`map-card` / `[type Map]`)
+
+Render an interactive pannable/zoomable OpenStreetMap view on **Android** (inline card + **`⛶ Expand`** fullscreen modal), **Desktop** (drag-pan, cursor-anchored wheel zoom, double-click zoom), and **Apple** (`Canvas` + `DragGesture`/`MagnifyGesture` + fullscreen sheet) from any `Location`, `FlightStatus`/`FlightState`, `Person`, `CalendarEvent`, `Document`, or list of items:
+
+```kcats
+[[[type Location]
+  [id "place_meiji"]
+  [name "Meiji Jingu"]
+  [subtitle "Shibuya, Tokyo"]
+  [icon "⛩️"]
+  [color "#10B981"]
+  [lat 35.6764]
+  [lon 139.6993]
+  [citation "wiki:Meiji_Shrine"]
+  [description "# Meiji Jingu\n\nForested Shinto shrine dedicated to Emperor Meiji."]]
+ [[type FlightStatus]
+  [id "flight:NH108:2027-01-01"]
+  [flight_iata "NH108"]
+  [route "HND → SFO"]
+  [icon "✈️"]
+  [heading_deg 62.0]
+  [lat 35.5494]
+  [lon 139.7798]]]
+map-card
+```
+
+- **Per-Item Marker Icons & Polylines**: Pass `[icon "⛩️"]` (or `[marker_icon]`, `[glyph]`, `[emoji]`, optional `[color "#RRGGBB"]`, and `[heading_deg 62.0]`). Omitting `[icon]` selects smart defaults (`✈️` for flights, `👤` for contacts, `📅` for events, `📍` for locations). Items with `[track_stream]` (such as live ADS-B `FlightStatus` tracks) or inline `[track [[lat lon] ...]]` render full polyline paths automatically.
+- **Google Maps-Style Place Card & Document Reader**: Tapping or clicking any marker opens a Place Card showing summary metadata, copyable coordinates, **`+` Push to Stack**, **`🔗 Article`** (when `[citation "wiki:..."]` is present), and **`📖 Details`** (opening Subverse's full `DocumentReader` over an inline `[document]` or synthesized Markdown document).
+
+### 2. Running the `🗺️ Map Tiles` Bridge Persona (Co-Hosted With `✈️ Flight Status`)
+
+Clients never contact clearnet tile servers directly. Instead, a headless Bridge node hosts the **`🗺️ Map Tiles`** persona alongside **`✈️ Flight Status`** in the **same `subverse` process** using explicit `[persona]` stream routing:
+
+```bash
+./headless/target/release/subverse \
+  --data-dir ~/.local/share/subverse_bridge \
+  --name "Subverse Services" \
+  --listen /ip4/0.0.0.0/tcp/41018 \
+  --listen /ip6/::/tcp/41018 \
+  --daemon \
+  -p '2000 sleep
+      🔳 publish-flight-service [persona] 🔍 "Flight Status Root: " 🔀 🔗 print
+      [[rps 2.0] [revalidate-days 60]] publish-map-service [persona] 🔍 "Map Tiles Root: " 🔀 🔗 print'
+```
+
+- **Options for `publish-map-service`**:
+  - `[tile-url "https://tile.openstreetmap.org/{z}/{x}/{y}.png"]` *(or `SUBVERSE_MAP_TILE_URL`; supports `{z}`, `{x}`, `{y}`, `{-y}`, `{s}`)*
+  - `[mbtiles-path "/path/to/planet.mbtiles"]` *(or `SUBVERSE_MAP_MBTILES` for offline SQLite MBTiles 1.3 serving)*
+  - `[rps 2.0]` *(token-bucket upstream HTTP rate limit; default `2.0` req/s with `SubverseMapBridge/0.1` `User-Agent`)*
+  - `[revalidate-days 60]` *(warm Bridge tiles are served straight from local SQLite + CAS `BlobStore` with `0` upstream HTTP calls; after 60 days, conditional `If-None-Match` / `If-Modified-Since` `304 Not Modified` checks run on demand)*
+- **QuadKey Spatial Stream Pyramid (`Δz = 2`) & Mobile 2-Day Half-Life**:
+  - `maps:root` seeds `z = 0..2` (`21` world overview tiles) + `16` `[type MapSubstream]` pointers (`maps:q:<q2>` covering `z = 3..4`, down to `maps:q:<q16>` covering `z = 17..18`, `20` tiles per stream).
+  - `MapSubstream` and `MapTile` are exempt from recursive auto-follow: deeper substreams materialize lazily via `peer-demand` only when a client zooms into that QuadKey region (rendering upscaled ancestor UV sub-quadrants while child tiles stream in).
+  - Client replicas age by local `last_accessed_at` (`half_life = 172800`s = **2 days**). When expired, GC evicts the unowned replica stream (`tree_size -> 0`, `followed -> 0`) and deletes unreferenced CAS `.blob` files so zooming back to that place later cleanly re-downloads the tiles from the Bridge's long-term cache.
+- **Consuming on a Client**: Follow `<MAP_TILES_ROOT_ADDRESS>` (`"<MAP_TILES_ROOT_ADDRESS>" follow`), launch the published **`🗺️ World Map`** weave (`weave_world_map`), or set `[tile_publisher "<MAP_TILES_ROOT_ADDRESS>"]` (or `SUBVERSE_MAPS_PUBLISHER_ROOT`).
+
+### 3. Weave Control Points (`here`, `node [weave]`, `weave-control`) & Dynamic Weave Inputs
+
+Every running weave exposes a structured capability tree mirroring `node` (`inputs/{static,list,add,remove,events}`, `outputs/{static,primary}`, `display`, `local-input`, `scope/{get,focus,pop,mode}`, `items`, `notify/policy`, `lifecycle/{status,pause,resume}`):
+
+- **Inside a running weave program**: `node [weave]` (e.g. `node [weave inputs add] 🔍 <stream-or-list> ask 📤 •🗑️` to dynamically subscribe to ref-counted streams and read multiplexed `[[stream_id "..."] [item <node>]]` updates from `node [weave inputs events] 🔍`).
+- **In a weave's interactive REPL**: `here` (e.g. `here [inputs list] 🔍 🔳 ask liberator collect •🗑️`).
+- **From Workspace or scripts**: `"<weave_id>" weave-control` (or `node [weaves control] 🔍 "<weave_id>" ask 📤 •🗑️`).

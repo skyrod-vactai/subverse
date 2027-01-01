@@ -257,6 +257,11 @@ fn collect_protected_vault_stream_ids(node: &SubverseNode) -> HashSet<String> {
             protected.insert(pk.vault_cap.stream_id.clone());
         }
     }
+    for (sid, &cnt) in &g.dynamic_stream_refs {
+        if cnt > 0 && !sid.is_empty() {
+            protected.insert(sid.clone());
+        }
+    }
     protected
 }
 
@@ -331,6 +336,18 @@ fn gc_report_to_item(
         (
             fit!("view_history_purged"),
             Item::Int(report.view_history_purged as i64),
+        ),
+        (
+            fit!("replica_streams_evicted"),
+            Item::Int(report.replica_streams_evicted as i64),
+        ),
+        (
+            fit!("blobs_deleted"),
+            Item::Int(report.blobs_deleted as i64),
+        ),
+        (
+            fit!("blob_bytes_reclaimed"),
+            Item::Int(report.blob_bytes_reclaimed.min(i64::MAX as u64) as i64),
         ),
         (
             fit!("db_bytes"),
@@ -424,8 +441,14 @@ pub(crate) async fn run_node_gc_async(
         }
     };
     if !overrides.dry_run
+        && (report.replica_streams_evicted > 0 || report.blobs_deleted > 0)
+    {
+        node.map_tiles.clear_tile_cache();
+    }
+    if !overrides.dry_run
         && (report.total_nodes_expired > 0
             || report.total_edges_expired > 0
+            || report.replica_streams_evicted > 0
             || !pruned_weaves.is_empty())
     {
         node.weave_seq_tx.send_modify(|s| *s = s.wrapping_add(1));

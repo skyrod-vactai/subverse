@@ -13,7 +13,7 @@
 | `ios/` | Earlier iOS-only SwiftUI bootstrap + `IosPimBridge.swift` reference (superseded by universal `apple/`) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `assistant/` | Native Rust LocalAI research & Graph DB assistant (`subverse-assistant`) with DB-persisted resumable `StateGraph` |
-| `connectors/` | External knowledge & live proxy connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `flights.rs`, `connectors.kcats`) |
+| `connectors/` | External knowledge & live proxy connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `flights.rs`, `maps.rs`, `connectors.kcats`) |
 | `assets/` | Shared cross-platform app assets (`app_icon.png` single-source 1024×1024 opaque master icon synced across Apple, Android, and Desktop) |
 | `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_icons.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
@@ -29,31 +29,32 @@
 | `node_internal.rs` | Non-UniFFI `impl SubverseNode` methods (`init_internal`, persona/workspace helpers, `Drop`) |
 | `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, `SLH-DSA-SHA2-192s` cold root identities (`root_address` + depth-0 root override), non-exportable per-device `ML-DSA-65` working keys, Hybrid `ML-KEM-1024 + P-384` (`ml-kem-1024-p384-v1`) encryption & cold-recovery KEM sealing, disk-wrapped drawer (`drawer_wrap_key_v2`), epoch-aware Vault/role caps, `ProfileSlotBeacon`/`DmSlotBeacon` KEM grants, `delegate-chain` bundles, drawer provisioning & root identity hydration |
 | `seed.rs` | 12/24-word BIP-39 mnemonic generation/recovery, BIP-32-style deterministic slot-tree paths, `SLH-DSA-SHA2-192s` / `ML-DSA-65` / Hybrid `ML-KEM-1024 + P-384` KEM sealed-box helpers, `PersistedDrawerStateV1` (zero shared `persona_drawer_secret`) |
-| `weaves.rs` | Workspace weave, custom weave spec parsing & launching (`[wrap-input?]`, `[role-output]`, `[publisher-root]`/`[stream-key]`, `[note]` auto-hiding empty explanation), `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
+| `weaves.rs` | Workspace weave, custom weave spec parsing & launching (`[wrap-input?]`, `[role-output]`, `[publisher-root]`/`[stream-key]`, `[note]` auto-hiding empty explanation), ref-counted dynamic weave inputs (`WeaveDynamicState`), `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
 | `weave_pumps.rs` | Outbound item append (`IdentityLinkClaim`/`IdentityUnlinkClaim` edges & `WeaveStreamGrant` multi-writer stream grants), `[replace ✅]` & `Snippet` display-pump materialization, receiver draining, `branch_on_input?` auto-parenting, per-item `[notify ✅/🔳]` overrides & `BackupStatus` suppression, weave watchers & preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona/`VaultEpochRotation` item builders & parsers, per-sibling Hybrid `ML-KEM-1024 + P-384` persona grants, directional `dm_out_secret`/`dm_in_secret`/`intro_rv_token` contact reconciliation, intro & 1-RTT KEM identity-link gating, `WeaveStreamGrant` hydration, `hydrate_weave_inputs_sync` |
 | `identity_resolution.rs` | Authenticated mutual `same_actor_as` equivalence resolver (`commit_clock.seq`-cached), leaf-only `role="proxy"` non-transitivity, 5-tier viewer-relative canonical ranking, and `IdentityResolutionView` provenance explainer |
 | `mesh_watchers.rs` | Own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), deterministic vault-slot probing & epoch rotation handler, authenticated `ProfileSlotBeacon` and KEM-sealed `DmSlotBeacon` stream discovery (replacing NIKE & mutable DHT KV slot lists), system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Compact pubkey-commitment `subverse:intro2:` / `subverse:pair2:` QR handshakes, multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, zero-poll QR presenter/scanner handshakes (targeted `PushHead` with inline preimages), trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives, `subverse:intro2:` / `subverse:pair2:` QR URI codecs, & 1-RTT designated-verifier KEM `IdentityLinkChallenge`/`IdentityLinkProof` codecs |
-| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves/{scope,focus,output,wait,items,...}`, `personas`, `follow`, `notify`, `gc`, `backup`, `os`) to `SubverseNode` |
+| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams` w/ explicit `[persona]`, `weaves/{control,inputs,scope,focus,output,wait,items,...}`, `weave` control point, `personas`, `follow`, `notify`, `gc`, `backup`, `os`) to `SubverseNode` |
 | `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
 | `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, unified substream extractor & commit-driven recursive substream/key scanner (`scan_commits_for_keys_and_substreams`), read/write cap store registration |
 | `backup.rs` | F2F blind backup manifest (`BackupTarget`), DM `BackupOffer`/`BackupAcceptance`/`BackupStatus`, per-contact MB/`% free` quota enforcement & `half_life` decay eviction |
 | `gc.rs` | Periodic background half-life mark-and-sweep GC worker (`spawn_periodic_gc_worker`), `node [gc now]` promise trigger returning `GcStats`, DB + `statvfs` disk-pressure threshold scaling, & swap-semantic config pipes (`threshold`, `interval`, `space-pct`) |
 | `relations.rs` | Author identity name lookup, relation counts, item refs, `part_of`/reply/citation edge extraction & recursive scope counts |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
-| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` (`FocusScope`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, `PeerMeshStatus` / `RelayStatusItem` / `RecentSyncItem`, and snapshot types exported over UniFFI |
-| `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
+| `ui_model.rs` | Platform-neutral `UiNode` / `UiKind` (incl. `Map` / `UiMapMarker` / `UiMapTrack` / `MapViewportQuery` / `MapRenderedTile`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, `PeerMeshStatus`, and snapshot types exported over UniFFI |
+| `mapper.rs` | Maps `kcats` `Item`s and weave records (incl. `[type Map]`, `FlightStatus` tracks, and synthesized place `Document`s) into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
+| `maps.rs` | Web Mercator (`EPSG:3857`) & `Δz = 2` QuadKey spatial stream tree geometry (`maps:root` + `maps:q:<prefix>`), auto-fit camera bounds, and lazy client-side `MapTileManager` (ancestor UV upscale fallback + 24-cell MRU ref-counted `stream-follow`) |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
-| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`/`output-stream`), pure-`functional` `[suggest]` booster |
+| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`here`/`focus`/`unfocus`/`scope`/`scope-mode`/`send`/`output-stream`), pure-`functional` `[suggest]` booster |
 | `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard (`.vcf`) parser/exporter, structured `NativeContactRecord` → typed snapshot assoc, & persona-scoped DB resolver |
 | `ical.rs` | RFC 5545 iCalendar (`.ics`) parser/exporter, structured `NativeCalendarEventRecord` → typed snapshot assoc, & persona-scoped DB resolver |
 | `os_pim.rs` | Lazy `OsPimHub` (`node [os contacts/calendar/status/add-native]`), micro-batched `view:os_*` sink pipes, & native app presentation |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
-| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, query builders, pure transforms), `subverse_repl.kcats` (`weave-scope`, `weave-focus`, `link-identity`, `unlink-identity`, `resolve-identity`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
+| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, `map-card`, query builders, pure transforms), `subverse_repl.kcats` (`weave-control`, `weave-scope`, `weave-focus`, `link-identity`, `unlink-identity`, `resolve-identity`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
 
 ---
@@ -68,6 +69,7 @@
 | `views_workspace.rs` | Stack inspector canvas, active weave breadcrumb + `List \| Grid \| Table` view & inspector, kcats workbench/REPL |
 | `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop_layer` |
 | `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees (`ScopeRollup`, `CollectionMode::Table`, `FocusScope` `⑂ Branch`) into `iced` widgets |
+| `map_widget.rs` | Interactive `iced` Web Mercator OpenStreetMap tile compositor, custom-icon marker pins, polyline tracks, and Place Card overlay |
 | `selectable_text.rs` | Selectable plain/rich text widgets (`SelectableText`, `SelectableRich`) with drag, double/triple-click, Shift+Click, `Ctrl+C`/`Ctrl+A`, Primary clipboard, and right-click context menu |
 | `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |
 | `file_io.rs` | Image/file ingestion from disk, save-file chooser, external viewer spawning |
@@ -97,6 +99,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `ui/UiNodeRenderer.kt` | Renders `UiNode` trees (`ScopeRollup` banner, `FocusScope` / `⑂ Branch`, collection modes) in Jetpack Compose |
 | `ui/WorkbenchComponents.kt` | Reachability-aware `ReceptionBarsButton`, Personal Workspace full-height Object Browser, `?` REPL help dialog, module-filtered word palette, stack pills, and live token/alias completions |
 | `ui/RichViewerComponents.kt` | Rich media, comparison `Table`, document, and file attachment viewers |
+| `ui/MapComponents.kt` | Jetpack Compose interactive Web Mercator OpenStreetMap tile compositor (`MapCardView` + fullscreen dialog), pinch/pan gestures, custom-icon markers, polyline tracks, and Place Card sheet |
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
 | `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |
 | `ui/VisualHashBadge.kt` | Compose visual-hash avatar badge, Peek ID sheet, and `IdentityResolutionDialog` (`🔗 via <label>`) |
@@ -117,7 +120,7 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 | `SubverseKit/Sources/SubverseKit/Workbench/` | `StackWorkbenchDock.swift` (ToS-left stack strip, `✎ Edit`, multi-select, drag pills, inline Object Inspector), `WordPaletteView.swift` (module-filtered word chips + hover tooltips), `KcatsComposerBar.swift` (dual `Text` / `kcats` composer, `+` attach/voice menu, bracket auto-pairing, live completions, `Tab`/`↑↓` shortcuts), `KcatsDraftScanner.swift`, `HistoryAndHelpSheets.swift` |
 | `SubverseKit/Sources/SubverseKit/Media/` | `VoiceRecorder.swift` (`AVAudioEngine` 16 kHz mono PCM + 24-bar banner), `VoicePlayer.swift` (in-memory FLAC + 48-bar scrub + sticky `1×/1.5×/2×`), `MediaIngest.swift` (HEIC→JPEG transcode, 1280px resize, vCard/iCal/file routing), `FileBridge.swift` (`openBlocked` guard, QuickLook/`fileExporter`), `DocumentSheets.swift` (`DocumentReaderSheet` + `MarkdownDocComposerSheet`), `ThreadingSheets.swift` (`RespondSheetView` + `ItemRelationsSheetView`) |
 | `SubverseKit/Sources/SubverseKit/Onboarding/` | `OnboardingFlowView.swift`, `PersonaSheetView.swift` (+ device revocation), `QrCodeSupport.swift` (`CIQRCodeGenerator` + iOS `AVCaptureSession` QR scanner), `QrAndPairingSheets.swift` (QR Intro, Link New Device, Brokered Intros) |
-| `SubverseKit/Sources/SubverseKit/UiTree/` | `UiNodeView.swift` (all 24 `UiKind` variants incl. `Markdown` + interactive audio/file/relations + `🔗 via` provenance pill), `CollectionViews.swift` (`List \| Grid \| Table`), `VisualHashView.swift` (`Canvas` portrait, Peek ID, & `IdentityResolutionSheet`) |
+| `SubverseKit/Sources/SubverseKit/UiTree/` | `UiNodeView.swift` (all 25 `UiKind` variants incl. `Map` & `Markdown` + interactive audio/file/relations + `🔗 via` provenance pill), `MapCardView.swift` (SwiftUI `Canvas` tile compositor + Place Card), `CollectionViews.swift` (`List \| Grid \| Table`), `VisualHashView.swift` (`Canvas` portrait, Peek ID, & `IdentityResolutionSheet`) |
 | `App/SubverseApp.swift` / `ShareExtension/ShareViewController.swift` | Universal SwiftUI `@main` entry point (`BGAppRefreshTask` registration) & zero-Rust iOS Share Extension staging into App Group `ShareInbox/` |
 
 ---

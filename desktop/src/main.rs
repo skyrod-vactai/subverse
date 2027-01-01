@@ -1,4 +1,5 @@
 mod audio_io;
+mod map_widget;
 mod onboarding;
 mod platform;
 mod selectable_text;
@@ -386,6 +387,7 @@ struct SubverseDesktop {
     last_error: Option<String>,
     status_note: Option<String>,
     collection_modes: HashMap<u32, CollectionMode>,
+    map_states: HashMap<String, map_widget::DesktopMapViewState>,
     expanded_doc_weaves: HashSet<String>,
     lightbox: Option<LightboxState>,
     audio_player: AudioPlayer,
@@ -549,6 +551,7 @@ impl SubverseDesktop {
             last_error: None,
             status_note: None,
             collection_modes: HashMap::new(),
+            map_states: HashMap::new(),
             expanded_doc_weaves: HashSet::new(),
             lightbox: None,
             audio_player: AudioPlayer::new(),

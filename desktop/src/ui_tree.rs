@@ -114,6 +114,7 @@ pub fn md_anchor_container_id(scope: DocScope, doc_id: &str, block_idx: u32) -> 
 pub struct UiRenderCtx<'a> {
     pub node: &'a subverse_core::SubverseNode,
     pub mode_overrides: &'a HashMap<u32, CollectionMode>,
+    pub map_states: &'a HashMap<String, crate::map_widget::DesktopMapViewState>,
     pub active_audio: Option<ActiveAudioView>,
     pub audio_speed: f32,
     pub doc_scope: DocScope,
@@ -207,6 +208,7 @@ pub enum UiAction {
     FocusScope {
         target_id: String,
     },
+    Map(crate::map_widget::MapUiAction),
 }
 
 pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
@@ -281,6 +283,32 @@ fn render_ui_node<'a>(
             .size(12)
             .color(p.text_muted)
             .into(),
+
+        UiKind::Map {
+            map_id,
+            title,
+            initial_center_lat,
+            initial_center_lon,
+            initial_zoom,
+            tile_publisher,
+            tile_root_stream_id,
+            markers,
+            tracks,
+        } => crate::map_widget::render_map_card(
+            tree,
+            node,
+            map_id,
+            title,
+            *initial_center_lat,
+            *initial_center_lon,
+            *initial_zoom,
+            tile_publisher,
+            tile_root_stream_id,
+            markers,
+            tracks,
+            ctx,
+            show_actions,
+        ),
 
         UiKind::ProgressBar {
             label,
@@ -1733,8 +1761,10 @@ fn render_ui_node<'a>(
                         };
                         if let Some(preview) = chip_preview {
                             scalar_chips.push((f.key.as_str(), preview));
-                        } else if matches!(val_node.kind, UiKind::ProgressBar { .. })
-                            || should_hide_adhoc_field_label(&f.key, is_headerless)
+                        } else if matches!(
+                            val_node.kind,
+                            UiKind::ProgressBar { .. } | UiKind::Map { .. }
+                        ) || should_hide_adhoc_field_label(&f.key, is_headerless)
                         {
                             field_rows =
                                 field_rows.push(render_ui_node(tree, val_node, ctx, false, false));
@@ -3386,7 +3416,7 @@ fn push_card_capability_buttons<'a>(
     row_el
 }
 
-fn plus_stack_button<'a>(
+pub(crate) fn plus_stack_button<'a>(
     handle: &str,
     on_stack: bool,
     sealed: bool,

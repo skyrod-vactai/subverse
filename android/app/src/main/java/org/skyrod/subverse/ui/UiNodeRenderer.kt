@@ -502,6 +502,17 @@ fun UiNodeView(
             }
         }
 
+        is UiKind.Map -> {
+            MapCardView(
+                tree = tree,
+                node = node,
+                map = k,
+                callbacks = callbacks,
+                showActions = showActions,
+                modifier = modifier
+            )
+        }
+
         is UiKind.Program -> {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -1266,7 +1277,7 @@ fun UiNodeView(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 nonScalarFields.forEach { (key, valNode) ->
-                                    if (valNode.kind is UiKind.ProgressBar || shouldHideAdHocFieldLabel(key, isHeaderless)) {
+                                    if (valNode.kind is UiKind.ProgressBar || valNode.kind is UiKind.Map || shouldHideAdHocFieldLabel(key, isHeaderless)) {
                                         UiNodeView(
                                             tree = tree,
                                             node = valNode,

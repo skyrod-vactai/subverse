@@ -191,4 +191,14 @@
                                         [replace] ✅ assign
                                         [stream_heads] unassign]
                                        [🗑️ [[type Skip]] association]
-                                       ↔️]]]]]
+                                       ↔️]]]]
+  [map-card [[spec [[[[Location FlightStatus FlightState FlightCatalogEntry Map MapView MapCard Person CalendarEvent Document list] target]] [Map]]]
+             [doc "Pure constructor wrapping a Location, FlightStatus, marker association, or list of items into an interactive [type Map] component."]
+             [definition [[👥 [type] 🔍] [🗑️ 🔳] 🩹 ▶️
+                          [[Map "Map" MapView "MapView" MapCard "MapCard"] 🔀 contains?
+                           [🗑️]
+                           [👥 [[title name flight_iata label] [or or or "Map" or] 🤹 •🗑️] [🗑️ 🗑️ "Map"] 🩹 ▶️
+                            [[type Map] [title 1️⃣] [items [2️⃣]]] 🎒 association]
+                           ↔️]
+                          [[[type Map] [title "Map"] [items 1️⃣]] 🎒 association]
+                          ↔️]]]]]

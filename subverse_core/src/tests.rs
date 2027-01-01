@@ -8199,6 +8199,7 @@ END:VCARD\r\n";
             scope_modes: HashMap::new(),
             snippet_bases: HashMap::new(),
             snippet_logs: HashMap::new(),
+            dyn_ctl: Default::default(),
         };
 
         let summary = build_weave_summary(&inst, &default_category_defaults_map());
@@ -15256,5 +15257,142 @@ END:VCARD\r\n";
             "🖼️ Why does this button overlap on mobile?"
         );
 
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn weave_control_point_and_dynamic_inputs_refcount_and_map_substream_no_autofollow() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_weave_ctl_{unique_ns}.db"));
+        let ks = Arc::new(Mutex::new(HashMap::new()));
+        let (node, _) =
+            provision_via_onboarding(&cache_dir, &schemas_dir, &db_path, ks, "Dev", "Alice", "");
+
+        // 1. Verify `MapSubstream` and `MapTile` are exempted from recursive auto-follow
+        let map_sub_item = parse_kcats_literal(
+            r#"[[type MapSubstream]
+                [id "maps:sub:03"]
+                [quadkey_prefix "03"]
+                [substream_cap [[type Stream]
+                                [id "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"]
+                                [script-hash "IujUYEIV79ObinRtN6sAWoR6MkOQvdnps-fAskk1fYk"]
+                                [encrypted 🔳]]]]"#,
+        );
+        assert!(
+            extract_embedded_substreams(&map_sub_item).is_empty(),
+            "MapSubstream must NOT trigger recursive commit-scanner auto-follow"
+        );
+
+        // Create two dynamic location streams and launch a custom weave that subscribes/unsubscribes via `node [weave]`!
+        let setup_out = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            [[key "dyn:track:a"] [title "Track A"] [encrypted 🔳]] stream
+            [[key "dyn:track:b"] [title "Track B"] [encrypted 🔳]] stream
+            [[id "weave_dyn_test"]
+             [title "Dynamic Map Weave"]
+             [local-input? ✅]
+             [program
+              [🗑️
+               [[[running ✅]] association
+                [[[running] 🔍] 🛡️]
+                [🗑️
+                 node [weave local-input] 🔍 node [weave inputs events] 🔍 pair attend
+                 [first pipe-info [endpoint handoff] 🔍
+                  node [weave local-input] 🔍 pipe-info [endpoint handoff] 🔍 =] 🛡️ ▶️
+                 [🗑️ second
+                  [[[[cmd] 🔍 "sub" =]
+                    [🗑️ [cap] 🔍 node [weave inputs add] 🔍 🔀 ask 📤 •🗑️ 🗑️]]
+                   [[[cmd] 🔍 "unsub" =]
+                    [🗑️ [cap] 🔍 node [weave inputs remove] 🔍 🔀 ask 📤 •🗑️ 🗑️]]
+                   [[✅] [🗑️ 🗑️]]]
+                  decide]
+                 [second [item] 🔍 node [weave display] 🔍 🔀 📮 🗑️]
+                 ↔️]
+                ⏳ ▶️ 🗑️]
+               ▶️]]]
+            weave
+            "weave_dyn_test" weave-control [type] 🔍
+            "#
+            .to_string(),
+        );
+        assert!(setup_out.ok, "setup failed: {:?}", setup_out.error_message);
+        let stack_top = {
+            let g = node.inner.lock().unwrap();
+            g.env.stack.front().cloned().unwrap()
+        };
+        assert_eq!(item_as_str(&stack_top).as_deref(), Some("WeaveControl"));
+
+        // Evaluate `here` inside `weave_dyn_test` and dynamically subscribe `Track A` via `node [weave]` (inside) and `Track B` via `here` (outside)!
+        let sub_out = node.eval_kcats(
+            "weave_dyn_test".to_string(),
+            r#"
+            🗑️ 🗑️
+            ;; Stack now has: track_a_pipe (NoS), track_b_pipe (ToS)
+            👥 stream-cap here [inputs add] 🔍 🔀 ask 📤 •🗑️ 🗑️
+            🔀
+            👥 stream-cap [[cmd "sub"] [cap 1️⃣]] 🎒 association send
+            ;; Append a Location point to each stream!
+            [[id "loc_a1"] [type Location] [lat 35.68] [lon 139.76] [address "Tokyo"]] association 📮
+            🔀
+            [[id "loc_b1"] [type Location] [lat 37.77] [lon -122.41] [address "SF"]] association 📮
+            here [inputs list] 🔍 🔳 ask 📤 •🗑️ 📏
+            "#
+            .to_string(),
+        );
+        assert!(sub_out.ok, "sub_out failed: {:?}", sub_out.error_message);
+
+        // Wait up to 3s for both dynamic Location items to appear in `weave_dyn_test` display items
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_both = false;
+        while Instant::now() < deadline {
+            let items = node.weave_items("weave_dyn_test".to_string());
+            let ids: HashSet<String> = items
+                .into_iter()
+                .filter_map(|wi| {
+                    wi.content
+                        .nodes
+                        .get(wi.content.root as usize)
+                        .and_then(|n| n.item_id.clone())
+                })
+                .collect();
+            if ids.contains("loc_a1") && ids.contains("loc_b1") {
+                saw_both = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if !saw_both {
+            let g = node.inner.lock().unwrap();
+            let w = g.weaves.get("weave_dyn_test").unwrap();
+            let t_info = w.task_handle.as_ref().map(|t| format!("{t:?}"));
+            let raw_items: Vec<String> = w.items.iter().map(|r| format!("{}: {}", r.id, r.item.emit())).collect();
+            panic!(
+                "weave_dyn_test did not receive both items; task={t_info:?}, dyn_in_keys={:?}, raw_items={raw_items:?}",
+                w.dyn_ctl.dynamic_inputs.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let ref_cnt_before = node.inner.lock().unwrap().dynamic_stream_refs.len();
+        assert_eq!(ref_cnt_before, 2);
+
+        // Remove all dynamic inputs via `here [inputs remove] 🔍 "all" ask` and verify refcounts drop to 0!
+        let rem_out = node.eval_kcats(
+            "weave_dyn_test".to_string(),
+            r#"🗑️ here [inputs remove] 🔍 "all" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(rem_out.ok, "rem_out failed: {:?}", rem_out.error_message);
+        let ref_cnt_after = node.inner.lock().unwrap().dynamic_stream_refs.len();
+        assert_eq!(ref_cnt_after, 0, "dynamic_stream_refs must drop to 0 after removing dynamic inputs");
+
+        drop(node);
         let _ = std::fs::remove_file(&db_path);
     }

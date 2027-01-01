@@ -104,7 +104,7 @@
                  graph-activate graph-edge graph-frontier graph-fts graph-node
                  graph-query graph-stream graph-tombstone graph-view-apply
                  graph-view-ensure graph-view-step graph-watch halt handoff
-                 identity-status node peer-connect peer-peers peer-relay peer-start peer-stop
+                 identity-status node peer-connect peer-demand peer-peers peer-relay peer-start peer-stop
                  pipe-info platform random receiver root-assign root-create root-revoke
                  root-revoke-self sender serversocket socket standard stream-chunk
                  stream-create stream-follow stream-freeze stream-info stream-ingest

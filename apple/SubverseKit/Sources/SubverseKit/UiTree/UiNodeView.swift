@@ -27,6 +27,9 @@ public struct UiRenderCallbacks: Sendable {
     public var inlineRespondBuilder: (@MainActor @Sendable (String, String) -> AnyView)?
     public var onInspectRelations: @MainActor @Sendable (String, String?, String) -> Void
     public var onInspectIdentity: @MainActor @Sendable (String) -> Void
+    public var onQueryMapTiles: (@Sendable (MapViewportQuery) -> [MapRenderedTile])?
+    public var onCloseMapViewport: (@Sendable (String) -> Void)?
+    public var mapRevision: UInt64
 
     public init(
         activeAudio: ActiveVoicePlayback? = nil,
@@ -52,7 +55,10 @@ public struct UiRenderCallbacks: Sendable {
         activeRespondHandle: String? = nil,
         inlineRespondBuilder: (@MainActor @Sendable (String, String) -> AnyView)? = nil,
         onInspectRelations: @escaping @MainActor @Sendable (String, String?, String) -> Void = { _, _, _ in },
-        onInspectIdentity: @escaping @MainActor @Sendable (String) -> Void = { _ in }
+        onInspectIdentity: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onQueryMapTiles: (@Sendable (MapViewportQuery) -> [MapRenderedTile])? = nil,
+        onCloseMapViewport: (@Sendable (String) -> Void)? = nil,
+        mapRevision: UInt64 = 0
     ) {
         self.activeAudio = activeAudio
         self.stickyAudioSpeed = stickyAudioSpeed
@@ -78,6 +84,9 @@ public struct UiRenderCallbacks: Sendable {
         self.inlineRespondBuilder = inlineRespondBuilder
         self.onInspectRelations = onInspectRelations
         self.onInspectIdentity = onInspectIdentity
+        self.onQueryMapTiles = onQueryMapTiles
+        self.onCloseMapViewport = onCloseMapViewport
+        self.mapRevision = mapRevision
     }
 }
 
@@ -468,6 +477,33 @@ public struct UiNodeView: View {
             }
             .padding(10)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+
+        case .map(
+            let mapId,
+            let title,
+            let initialCenterLat,
+            let initialCenterLon,
+            let initialZoom,
+            let tilePublisher,
+            let tileRootStreamId,
+            let markers,
+            let tracks
+        ):
+            MapCardView(
+                mapId: mapId,
+                title: title,
+                initialCenterLat: initialCenterLat,
+                initialCenterLon: initialCenterLon,
+                initialZoom: initialZoom,
+                tilePublisher: tilePublisher,
+                tileRootStreamId: tileRootStreamId,
+                markers: markers,
+                tracks: tracks,
+                itemHandle: node.itemHandle,
+                onStack: node.onStack,
+                nodeMap: nodeMap,
+                callbacks: callbacks
+            )
         }
     }
 
@@ -1073,6 +1109,7 @@ public struct UiNodeView: View {
                         if let val = nodeMap[field.valueNode] {
                             let hideLabel: Bool = {
                                 if case .progressBar = val.kind { return true }
+                                if case .map = val.kind { return true }
                                 return isHeaderless && Self.anonymousAdHocFieldKeys.contains(field.key.lowercased())
                             }()
                             if hideLabel {

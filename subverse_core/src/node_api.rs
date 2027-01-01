@@ -7927,6 +7927,18 @@ impl SubverseNode {
             },
         }
     }
+
+    /// Resolves visible `256×256` Web Mercator PNG tiles (with immediate ancestor-tile UV upscale
+    /// fallback) for an interactive `UiKind::Map` viewport and lazily follows/unfollows QuadKey
+    /// spatial substreams along the visible root-to-leaf pyramid.
+    pub fn map_viewport_tiles(&self, query: MapViewportQuery) -> Vec<MapRenderedTile> {
+        self.map_tiles.viewport_tiles(self, query)
+    }
+
+    /// Releases any dynamic QuadKey spatial substream subscriptions held by a closed `UiKind::Map` viewport.
+    pub fn close_map_viewport(&self, map_id: String) {
+        self.map_tiles.close_viewport(self, &map_id);
+    }
 }
 
 pub(crate) fn attach_part_of_if_assoc(item: Item, focus_id: Option<&str>) -> Item {

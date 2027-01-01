@@ -2843,7 +2843,8 @@ async fn process_commit_scan(
         };
     }
 
-    let (affected_weaves, stack_affected, stack_depth) = {
+    let map_stream_hit = node_live.map_tiles.has_any_held_stream(&affected);
+    let (mut affected_weaves, stack_affected, stack_depth, fg_weave) = {
         let mut g = node_live.inner.lock().unwrap();
         if !module_or_schema_streams.is_empty() {
             g.schema_registry.refresh_if_needed();
@@ -2871,8 +2872,14 @@ async fn process_commit_scan(
             .iter()
             .any(|it| item_references_any_stream(it, &affected));
         let depth = g.env.stack.len() as u32;
-        (wids, stack_hit, depth)
+        (wids, stack_hit, depth, g.active_foreground_weave.clone())
     };
+    if map_stream_hit {
+        let target_wid = fg_weave.unwrap_or_else(|| "map_tiles".to_string());
+        if !affected_weaves.contains(&target_wid) {
+            affected_weaves.push(target_wid);
+        }
+    }
     let any_weave = !affected_weaves.is_empty();
     for wid in affected_weaves {
         node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });

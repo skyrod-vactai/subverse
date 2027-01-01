@@ -1566,6 +1566,8 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 | "BackupAcceptance"
                 | "BackupStatus"
                 | "DatasetShard"
+                | "MapSubstream"
+                | "MapTile"
         )
     ) {
         return;

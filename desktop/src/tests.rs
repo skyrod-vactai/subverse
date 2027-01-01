@@ -3537,4 +3537,86 @@
             };
             assert!(crate::views_workspace::should_show_scope_nav_bar(&branching));
         }
+
+        #[test]
+        fn map_card_renders_custom_icons_and_opens_place_document_reader() {
+            use super::*;
+            let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_map_test_{ns}"));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (mut app, _task) = SubverseDesktop::boot();
+                let eval_out = app.node.eval_kcats(
+                    "workspace".to_string(),
+                    r##"[[[type Location] [id "shrine_meiji"] [name "Meiji Jingu"] [icon "⛩️"] [lat 35.6764] [lon 139.6993] [description "# Meiji Shrine\n\nForested Shinto shrine in Shibuya."]]
+                         [[type FlightStatus] [id "flight_nh108"] [flight_iata "NH108"] [route "HND -> SFO"] [lat 35.5494] [lon 139.7798] [heading_deg 62.0]]] map-card"##.to_string(),
+                );
+                assert!(eval_out.ok, "map-card eval failed: {:?}", eval_out.error_message);
+                let _ = app.update(Message::NodeEvent(NodeEvent::StackChanged { depth: 1 }));
+
+                let tree = app.inspected_tree.clone().expect("inspected Map tree");
+                let root = &tree.nodes[tree.root as usize];
+                let (map_id, doc_handle, doc_id) = match &root.kind {
+                    UiKind::Map {
+                        map_id,
+                        markers,
+                        ..
+                    } => {
+                        assert_eq!(markers.len(), 2);
+                        assert_eq!(markers[0].icon, "⛩️");
+                        assert_eq!(markers[0].title, "Meiji Jingu");
+                        assert_eq!(markers[1].icon, "✈️");
+                        assert_eq!(markers[1].heading_deg, Some(62.0));
+                        let d_idx = markers[0].doc_node.expect("synthesized place Document") as usize;
+                        let dn = &tree.nodes[d_idx];
+                        let did = match &dn.kind {
+                            UiKind::Document { doc_id, raw_markdown, .. } => {
+                                assert!(raw_markdown.contains("Forested Shinto shrine"));
+                                doc_id.clone()
+                            }
+                            other => panic!("expected UiKind::Document, got {other:?}"),
+                        };
+                        (map_id.clone(), dn.item_handle.clone(), did)
+                    }
+                    other => panic!("expected UiKind::Map, got {other:?}"),
+                };
+
+                // Render initial map card, select marker (Place Card overlay), zoom, and open DocumentReader
+                let _ = app.view();
+                let _ = app.update(Message::UiTreeAction(UiAction::Map(
+                    crate::map_widget::MapUiAction::SelectMarker {
+                        map_id: map_id.clone(),
+                        marker_id: Some("shrine_meiji".to_string()),
+                    },
+                )));
+                let _ = app.view();
+                let _ = app.update(Message::UiTreeAction(UiAction::Map(
+                    crate::map_widget::MapUiAction::SetCamera {
+                        map_id,
+                        center_lat: 35.6764,
+                        center_lon: 139.6993,
+                        zoom: 14.0,
+                        width_px: 640,
+                        height_px: 320,
+                    },
+                )));
+                let _ = app.view();
+
+                let _ = app.update(Message::UiTreeAction(UiAction::OpenDocumentReader {
+                    item_handle: doc_handle,
+                    doc_id,
+                }));
+                assert!(app.doc_reader.is_some(), "clicking marker Details must open DocumentReader");
+                let _ = app.view();
+            });
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }

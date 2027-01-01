@@ -381,6 +381,14 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         .and_then(mapper::item_as_i64)
                         .unwrap_or(0);
                     format!("🛡️ Backup offer · {targets} streams")
+                } else if matches!(t_low.as_str(), "map" | "mapview" | "mapcard" | "interactivemap") {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Map".to_string());
+                    format!("🗺️ {title}")
                 } else if t_low == "stream" {
                     let sid = entries
                         .get("id")

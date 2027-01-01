@@ -1837,6 +1837,58 @@ impl SubverseDesktop {
                             .explain_identity_resolution(signer_id, self.active_weave_id.clone()),
                     );
                 }
+                UiAction::Map(map_act) => match map_act {
+                    crate::map_widget::MapUiAction::SetCamera {
+                        map_id,
+                        center_lat,
+                        center_lon,
+                        zoom,
+                        width_px,
+                        height_px,
+                    } => {
+                        let entry = self.map_states.entry(map_id).or_insert_with(|| {
+                            crate::map_widget::DesktopMapViewState {
+                                center_lat,
+                                center_lon,
+                                zoom,
+                                selected_marker_id: None,
+                                width_px,
+                                height_px,
+                                last_marker_count: 1,
+                            }
+                        });
+                        entry.center_lat = center_lat;
+                        entry.center_lon = center_lon;
+                        entry.zoom = zoom;
+                        entry.width_px = width_px;
+                        entry.height_px = height_px;
+                    }
+                    crate::map_widget::MapUiAction::SelectMarker { map_id, marker_id } => {
+                        if let Some(entry) = self.map_states.get_mut(&map_id) {
+                            entry.selected_marker_id = marker_id;
+                        } else {
+                            let (c_lat, c_lon, c_z, m_cnt) = self
+                                .find_map_defaults_in_ui(&map_id)
+                                .unwrap_or((20.0, 0.0, 2.0, 1));
+                            self.map_states.insert(
+                                map_id,
+                                crate::map_widget::DesktopMapViewState {
+                                    center_lat: c_lat,
+                                    center_lon: c_lon,
+                                    zoom: c_z,
+                                    selected_marker_id: marker_id,
+                                    width_px: 640,
+                                    height_px: 320,
+                                    last_marker_count: m_cnt,
+                                },
+                            );
+                        }
+                    }
+                    crate::map_widget::MapUiAction::CopyCoordinates(coords) => {
+                        self.status_note = Some(format!("Copied coordinates: {coords}"));
+                        return iced::clipboard::write(coords);
+                    }
+                },
                 UiAction::FocusScope { target_id } => {
                     if let Some(wid) = self.active_weave_id.clone() {
                         self.node.set_weave_focus(wid, Some(target_id));
@@ -3733,6 +3785,46 @@ impl SubverseDesktop {
             .width(Length::Fill)
             .style(card_box(dark, true, 12.0))
             .into()
+    }
+
+    pub(crate) fn find_map_defaults_in_ui(
+        &self,
+        target_map_id: &str,
+    ) -> Option<(f64, f64, f64, usize)> {
+        let search_tree = |t: &UiTree| -> Option<(f64, f64, f64, usize)> {
+            for n in &t.nodes {
+                if let UiKind::Map {
+                    ref map_id,
+                    initial_center_lat,
+                    initial_center_lon,
+                    initial_zoom,
+                    ref markers,
+                    ..
+                } = n.kind
+                {
+                    if map_id == target_map_id {
+                        return Some((
+                            initial_center_lat,
+                            initial_center_lon,
+                            initial_zoom,
+                            markers.len(),
+                        ));
+                    }
+                }
+            }
+            None
+        };
+        if let Some(ref it) = self.inspected_tree {
+            if let Some(hit) = search_tree(it) {
+                return Some(hit);
+            }
+        }
+        for wi in &self.weave_items {
+            if let Some(hit) = search_tree(&wi.content) {
+                return Some(hit);
+            }
+        }
+        None
     }
 
 }

@@ -1070,6 +1070,59 @@ pub(crate) fn build_weave_overlay_env(
         }
     }
 
+    let wid_lit =
+        serde_json::to_string(weave_id).unwrap_or_else(|_| format!("\"{weave_id}\""));
+    if is_workspace {
+        let ws_here_src = format!(
+            "[[here [[spec [🔳 [association]]] \
+               [doc \"Returns Personal Workspace's self-describing control-point capability tree.\"] \
+               [definition [node [weaves control] 🔍 {wid_lit} ask 📤 •🗑️]]]]]"
+        );
+        let cached_ws_here = guard
+            .schema_registry
+            .cache
+            .lock()
+            .unwrap()
+            .compiled_overlays
+            .get(&ws_here_src)
+            .cloned();
+        let compiled_ws_here = if let Some(hit) = cached_ws_here {
+            Some(hit)
+        } else {
+            let mut tmp_dict = env.dictionary.clone();
+            if let Ok(overlay_ns) = tmp_dict.register_module_with_axioms(&ws_here_src, &[]) {
+                let entries: Vec<(kcats::types::Word, DictEntry)> = tmp_dict
+                    .words
+                    .iter()
+                    .filter(|(w, _)| w.namespace == Some(overlay_ns))
+                    .map(|(w, e)| (w.clone(), e.clone()))
+                    .collect();
+                guard
+                    .schema_registry
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .compiled_overlays
+                    .insert(ws_here_src, (overlay_ns, entries.clone()));
+                Some((overlay_ns, entries))
+            } else {
+                None
+            }
+        };
+        if let Some((overlay_ns, entries)) = compiled_ws_here {
+            {
+                let words_mut = env.dictionary.words.mutate();
+                for (k, v) in entries {
+                    words_mut.insert(k, v);
+                }
+            }
+            env.dictionary.modules.retain(|m| *m != overlay_ns);
+            env.dictionary.modules.push(overlay_ns);
+            overlay_namespaces.push(overlay_ns);
+            local_modules.insert(overlay_ns, "Subverse".to_string());
+        }
+    }
+
     if let Some(w) = weave_opt.filter(|w| w.kind != WeaveKind::Workspace) {
         if let Some(ref inline_item) = w.inline_module {
             if let Some(mod_rec) = parse_kcats_module_item(
@@ -1134,6 +1187,11 @@ pub(crate) fn build_weave_overlay_env(
         } else {
             String::new()
         };
+        let writable_here = format!(
+            " [here [[spec [🔳 [association]]] \
+               [doc \"Returns '{title_safe}' weave's self-describing control-point capability tree (inputs, outputs, scope, items, notify, lifecycle).\"] \
+               [definition [node [weaves control] 🔍 {wid_lit} ask 📤 •🗑️]]]]"
+        );
         let overlay_src = format!(
             "[[focus [[spec [[[[association string boolean] target]] [WeaveScope]]] \
                [doc \"Zooms '{title_safe}' into a part_of scope item or ID (pass 🔳 for weave root).\"] \
@@ -1146,7 +1204,7 @@ pub(crate) fn build_weave_overlay_env(
                [definition [node [weaves scope] 🔍 {wid_lit} ask 📤 •🗑️]]]] \
               [scope-mode [[spec [[[string mode]] [WeaveScope]]] \
                [doc \"Sets '{title_safe}' active scope view mode (\\\"list\\\", \\\"grid\\\", or \\\"table\\\").\"] \
-               [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_send}{writable_output_stream}]"
+               [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_here}{writable_send}{writable_output_stream}]"
         );
         let cached_overlay = guard
             .schema_registry

@@ -2795,6 +2795,9 @@ impl<'a> ArenaBuilder<'a> {
                     });
                 return self.alloc(UiKind::Location { lat, lon, address }, raw_opt);
             }
+            "map" | "mapview" | "mapcard" | "interactivemap" => {
+                return self.build_map_node(raw_item, entries, depth);
+            }
             "invoice" => {
                 let invoice_id = entries
                     .get("id")
@@ -3716,6 +3719,417 @@ impl<'a> ArenaBuilder<'a> {
         )
     }
 
+    fn alloc_raw_handle(&mut self, item: &Item) -> Option<String> {
+        if contains_non_stream_pipe(item) {
+            return None;
+        }
+        let h = format!("h_{}", *self.next_handle_seq);
+        *self.next_handle_seq += 1;
+        self.handle_registry.insert(h.clone(), item.clone());
+        Some(h)
+    }
+
+    fn build_map_node(
+        &mut self,
+        raw_item: &Item,
+        entries: &BTreeMap<String, Item>,
+        depth: usize,
+    ) -> u32 {
+        let map_id = entries
+            .get("id")
+            .or_else(|| entries.get("map_id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("map_{}", self.nodes.len()));
+        let title = entries
+            .get("title")
+            .or_else(|| entries.get("name"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Map".to_string());
+        let tile_publisher = entries
+            .get("tile_publisher")
+            .or_else(|| entries.get("tile-publisher"))
+            .or_else(|| entries.get("publisher"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tile_root_stream_id = entries
+            .get("tile_stream")
+            .or_else(|| entries.get("tile-stream"))
+            .and_then(|v| {
+                resolve_stream_id_field(v).or_else(|| {
+                    extract_assoc_entries(v)
+                        .and_then(|e| e.get("id").and_then(resolve_stream_id_field))
+                })
+            })
+            .filter(|s| !s.is_empty());
+
+        let mut raw_items: Vec<Item> = Vec::new();
+        for key in ["items", "markers", "places", "locations"] {
+            if let Some(val) = entries.get(key) {
+                if extract_assoc_entries(val).is_some() {
+                    raw_items.push(val.clone());
+                } else if let Item::List(list) = val {
+                    raw_items.extend(list.iter().cloned());
+                }
+            }
+        }
+
+        let mut markers: Vec<UiMapMarker> = Vec::new();
+        let mut tracks: Vec<UiMapTrack> = Vec::new();
+        let mut all_coords: Vec<(f64, f64)> = Vec::new();
+
+        // Optional top-level `tracks` list (`[[[id "..."] [color "#..."] [points [...]]] ...]`)
+        if let Some(Item::List(tlist)) = entries.get("tracks") {
+            for (t_idx, t_item) in tlist.iter().enumerate() {
+                if let Some(te) = extract_assoc_entries(t_item) {
+                    let tid = te
+                        .get("id")
+                        .or_else(|| te.get("track_id"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| format!("track_{t_idx}"));
+                    let color_hex = te
+                        .get("color")
+                        .or_else(|| te.get("color_hex"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(pts_item) = te.get("points").or_else(|| te.get("path")) {
+                        let pts = parse_map_points_list(pts_item);
+                        if pts.len() >= 2 {
+                            for p in &pts {
+                                all_coords.push((p.lat, p.lon));
+                            }
+                            tracks.push(UiMapTrack {
+                                track_id: tid,
+                                color_hex,
+                                points: pts,
+                            });
+                        }
+                    }
+                } else {
+                    let pts = parse_map_points_list(t_item);
+                    if pts.len() >= 2 {
+                        for p in &pts {
+                            all_coords.push((p.lat, p.lon));
+                        }
+                        tracks.push(UiMapTrack {
+                            track_id: format!("track_{t_idx}"),
+                            color_hex: None,
+                            points: pts,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (idx, elem) in raw_items.iter().enumerate() {
+            let unwrapped = Self::unwrap_scope_collection_elem(elem);
+            if let Some(s) = item_as_str(&unwrapped) {
+                if let Some((lat, lon, label)) = parse_coord_string_shorthand(&s) {
+                    let clat = crate::maps::clamp_mercator_lat(lat);
+                    let wlon = crate::maps::wrap_mercator_lon(lon);
+                    let m_title = if label.is_empty() {
+                        format!("{clat:.4}, {wlon:.4}")
+                    } else {
+                        label
+                    };
+                    let sub = format!("{clat:.4}, {wlon:.4}");
+                    let md = format!("**Coordinates:** `{clat:.5}, {wlon:.5}`");
+                    let doc_node = Some(self.build_synthesized_place_doc(
+                        &format!("marker_{idx}"),
+                        &m_title,
+                        &sub,
+                        &md,
+                    ));
+                    all_coords.push((clat, wlon));
+                    markers.push(UiMapMarker {
+                        marker_id: format!("marker_{idx}"),
+                        lat: clat,
+                        lon: wlon,
+                        icon: "📍".to_string(),
+                        color_hex: None,
+                        heading_deg: None,
+                        title: m_title,
+                        subtitle: sub,
+                        summary_markdown: md,
+                        doc_node,
+                        citation_target: None,
+                        item_handle: self.alloc_raw_handle(&unwrapped),
+                    });
+                }
+                continue;
+            }
+
+            let Some(me) = extract_assoc_entries(&unwrapped) else {
+                continue;
+            };
+            let m_type_raw = me
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let m_type_low = m_type_raw.trim().to_ascii_lowercase();
+
+            // Extract track polyline if present on this item (inline `track`/`points` or `track_stream` / `flight_id`)
+            let item_color = me
+                .get("color")
+                .or_else(|| me.get("color_hex"))
+                .or_else(|| me.get("marker_color"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut db_track_pts: Vec<(f64, f64, Option<f64>)> = Vec::new();
+            if let Some(inline_track) = me
+                .get("track")
+                .or_else(|| me.get("points"))
+                .or_else(|| me.get("path"))
+                .filter(|v| matches!(v, Item::List(_)))
+            {
+                let pts = parse_map_points_list(inline_track);
+                for p in &pts {
+                    db_track_pts.push((p.lat, p.lon, None));
+                }
+                if pts.len() >= 2 {
+                    for p in &pts {
+                        all_coords.push((p.lat, p.lon));
+                    }
+                    tracks.push(UiMapTrack {
+                        track_id: format!("item_track_{idx}"),
+                        color_hex: item_color.clone(),
+                        points: pts,
+                    });
+                }
+            } else {
+                let track_sid = me
+                    .get("track_stream")
+                    .or_else(|| me.get("track-stream"))
+                    .and_then(|v| {
+                        resolve_stream_id_field(v).or_else(|| {
+                            extract_assoc_entries(v)
+                                .and_then(|e| e.get("id").and_then(resolve_stream_id_field))
+                        })
+                    });
+                let flight_id_opt = me
+                    .get("flight_id")
+                    .or_else(|| {
+                        matches!(
+                            m_type_low.as_str(),
+                            "flightstatus" | "flightstate" | "flightcatalogentry"
+                        )
+                        .then(|| me.get("id"))
+                        .flatten()
+                    })
+                    .and_then(item_as_str)
+                    .filter(|s| !s.is_empty());
+                if track_sid.is_some() || flight_id_opt.is_some() {
+                    db_track_pts = query_db_track_points(
+                        self.db_path,
+                        track_sid.as_deref(),
+                        flight_id_opt.as_deref(),
+                    );
+                    if db_track_pts.len() >= 2 {
+                        let pts: Vec<UiMapPoint> = db_track_pts
+                            .iter()
+                            .map(|&(la, lo, _)| UiMapPoint { lat: la, lon: lo })
+                            .collect();
+                        for p in &pts {
+                            all_coords.push((p.lat, p.lon));
+                        }
+                        tracks.push(UiMapTrack {
+                            track_id: flight_id_opt
+                                .unwrap_or_else(|| format!("track_{idx}")),
+                            color_hex: item_color
+                                .clone()
+                                .or_else(|| Some("#38BDF8".to_string())),
+                            points: pts,
+                        });
+                    }
+                }
+            }
+
+            let coords_opt = extract_item_lat_lon(&me)
+                .or_else(|| db_track_pts.last().map(|&(la, lo, _)| (la, lo)));
+            let Some((raw_lat, raw_lon)) = coords_opt else {
+                continue;
+            };
+            let lat = crate::maps::clamp_mercator_lat(raw_lat);
+            let lon = crate::maps::wrap_mercator_lon(raw_lon);
+            all_coords.push((lat, lon));
+
+            let marker_id = me
+                .get("id")
+                .or_else(|| me.get("marker_id"))
+                .or_else(|| me.get("flight_id"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("marker_{idx}"));
+            let icon = me
+                .get("icon")
+                .or_else(|| me.get("marker_icon"))
+                .or_else(|| me.get("glyph"))
+                .or_else(|| me.get("emoji"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_marker_icon_for_type(&m_type_low).to_string());
+            let heading_deg = me
+                .get("heading_deg")
+                .or_else(|| me.get("heading"))
+                .and_then(item_as_f64)
+                .or_else(|| db_track_pts.last().and_then(|&(_, _, h)| h))
+                .filter(|h| h.is_finite());
+
+            let m_title = me
+                .get("title")
+                .or_else(|| me.get("name"))
+                .or_else(|| me.get("label"))
+                .or_else(|| me.get("flight_iata"))
+                .or_else(|| me.get("address"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
+            let mut m_subtitle = me
+                .get("subtitle")
+                .or_else(|| me.get("route"))
+                .or_else(|| me.get("address"))
+                .or_else(|| me.get("category"))
+                .or_else(|| me.get("status"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if m_subtitle == m_title {
+                m_subtitle = format!("{lat:.4}, {lon:.4}");
+            }
+
+            let citation_target = me
+                .get("citation")
+                .or_else(|| me.get("wiki"))
+                .or_else(|| me.get("citation_target"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let summary_markdown = synthesize_marker_summary_markdown(&me, lat, lon, citation_target.as_deref());
+            let doc_node = if let Some(explicit_doc) = me.get("document").or_else(|| me.get("doc")) {
+                if let Some(de) = extract_assoc_entries(explicit_doc) {
+                    Some(self.build_document_node(explicit_doc, &de, depth + 1))
+                } else if let Some(doc_md) = item_as_str(explicit_doc).filter(|s| !s.trim().is_empty()) {
+                    Some(self.build_synthesized_place_doc(&marker_id, &m_title, &m_subtitle, &doc_md))
+                } else {
+                    Some(self.build_synthesized_place_doc(
+                        &marker_id,
+                        &m_title,
+                        &m_subtitle,
+                        &summary_markdown,
+                    ))
+                }
+            } else if matches!(
+                m_type_low.as_str(),
+                "document" | "documentsummary" | "article" | "blogpost"
+            ) {
+                Some(self.build_document_node(&unwrapped, &me, depth + 1))
+            } else {
+                Some(self.build_synthesized_place_doc(
+                    &marker_id,
+                    &m_title,
+                    &m_subtitle,
+                    &summary_markdown,
+                ))
+            };
+
+            markers.push(UiMapMarker {
+                marker_id,
+                lat,
+                lon,
+                icon,
+                color_hex: item_color,
+                heading_deg,
+                title: m_title,
+                subtitle: m_subtitle,
+                summary_markdown,
+                doc_node,
+                citation_target,
+                item_handle: self.alloc_raw_handle(&unwrapped),
+            });
+        }
+
+        let (fit_lat, fit_lon, fit_zoom) =
+            crate::maps::auto_fit_bounds_camera(&all_coords, 560.0, 340.0);
+        let explicit_center = entries
+            .get("center")
+            .and_then(|c| extract_assoc_entries(c).and_then(|ce| extract_item_lat_lon(&ce)).or_else(|| parse_lat_lon_pair(c)));
+        let (initial_center_lat, initial_center_lon) = explicit_center
+            .map(|(la, lo)| {
+                (
+                    crate::maps::clamp_mercator_lat(la),
+                    crate::maps::wrap_mercator_lon(lo),
+                )
+            })
+            .unwrap_or((fit_lat, fit_lon));
+        let initial_zoom = entries
+            .get("zoom")
+            .and_then(item_as_f64)
+            .filter(|z| z.is_finite())
+            .map(|z| z.clamp(1.0, crate::maps::MAX_MAP_ZOOM as f64))
+            .unwrap_or(fit_zoom);
+
+        self.alloc(
+            UiKind::Map {
+                map_id,
+                title,
+                initial_center_lat,
+                initial_center_lon,
+                initial_zoom,
+                tile_publisher,
+                tile_root_stream_id,
+                markers,
+                tracks,
+            },
+            Some(raw_item),
+        )
+    }
+
+    fn build_synthesized_place_doc(
+        &mut self,
+        marker_id: &str,
+        title: &str,
+        subtitle: &str,
+        markdown_body: &str,
+    ) -> u32 {
+        let doc_id = format!("place_doc:{marker_id}");
+        let parsed = markdown_doc::parse_markdown_raw(markdown_body);
+        let words = markdown_body.split_whitespace().count();
+        let reading_time_mins = ((words as u32).saturating_add(199) / 200).max(1);
+        let synth_doc_item: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), doc_id.clone().fit()),
+            (fit!("title"), title.to_string().fit()),
+            (fit!("summary"), subtitle.to_string().fit()),
+            (fit!("reading_time_mins"), Item::Int(reading_time_mins as i64)),
+            (fit!("body"), markdown_body.to_string().fit()),
+        ])
+        .fit();
+        self.alloc(
+            UiKind::Document {
+                doc_id,
+                stream_id: None,
+                title: title.to_string(),
+                summary: subtitle.to_string(),
+                author_id: String::new(),
+                author_name: String::new(),
+                published_at_ms: None,
+                published_at_display: String::new(),
+                reading_time_mins,
+                hero_media_node: None,
+                blocks: parsed.blocks,
+                anchors: parsed.anchors,
+                raw_markdown: markdown_body.to_string(),
+                body_loaded: true,
+            },
+            Some(&synth_doc_item),
+        )
+    }
+
     fn is_skipped_table_col(col: &str) -> bool {
         matches!(
             col,
@@ -4045,4 +4459,243 @@ fn capitalize_first(s: &str) -> String {
         None => String::new(),
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
     }
+}
+
+fn parse_lat_lon_pair(item: &Item) -> Option<(f64, f64)> {
+    if let Item::List(l) = item {
+        if l.len() == 2 {
+            let lat = item_as_f64(&l[0])?;
+            let lon = item_as_f64(&l[1])?;
+            if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) {
+                return Some((lat, lon));
+            }
+        }
+    }
+    None
+}
+
+fn extract_item_lat_lon(entries: &BTreeMap<String, Item>) -> Option<(f64, f64)> {
+    let lat = entries
+        .get("lat")
+        .or_else(|| entries.get("latitude"))
+        .and_then(item_as_f64);
+    let lon = entries
+        .get("lon")
+        .or_else(|| entries.get("lng"))
+        .or_else(|| entries.get("longitude"))
+        .and_then(item_as_f64);
+    if let (Some(a), Some(b)) = (lat, lon) {
+        if a.is_finite() && b.is_finite() {
+            return Some((a, b));
+        }
+    }
+    for nested_key in ["location", "geo", "coordinates", "position", "point"] {
+        if let Some(sub) = entries.get(nested_key) {
+            if let Some((a, b)) = parse_lat_lon_pair(sub) {
+                return Some((a, b));
+            }
+            if let Some(se) = extract_assoc_entries(sub) {
+                if let Some((a, b)) = extract_item_lat_lon(&se) {
+                    return Some((a, b));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_map_points_list(item: &Item) -> Vec<UiMapPoint> {
+    let mut out = Vec::new();
+    let Item::List(list) = item else {
+        return out;
+    };
+    for elem in list.iter() {
+        if let Some(pe) = extract_assoc_entries(elem) {
+            if let Some((lat, lon)) = extract_item_lat_lon(&pe) {
+                out.push(UiMapPoint {
+                    lat: crate::maps::clamp_mercator_lat(lat),
+                    lon: crate::maps::wrap_mercator_lon(lon),
+                });
+            }
+        } else if let Some((lat, lon)) = parse_lat_lon_pair(elem) {
+            out.push(UiMapPoint {
+                lat: crate::maps::clamp_mercator_lat(lat),
+                lon: crate::maps::wrap_mercator_lon(lon),
+            });
+        }
+    }
+    out
+}
+
+fn parse_coord_string_shorthand(raw: &str) -> Option<(f64, f64, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace(',', " ");
+    let mut parts = normalized.split_whitespace();
+    let lat_s = parts.next()?;
+    let lon_s = parts.next()?;
+    let lat = lat_s.parse::<f64>().ok()?;
+    let lon = lon_s.parse::<f64>().ok()?;
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return None;
+    }
+    let label: String = parts.collect::<Vec<_>>().join(" ");
+    Some((lat, lon, label))
+}
+
+fn default_marker_icon_for_type(t_low: &str) -> &'static str {
+    match t_low {
+        "flightstatus" | "flightstate" | "flightcatalogentry" => "✈️",
+        "person" | "contact" => "👤",
+        "calendarevent" | "event" => "📅",
+        "restaurant" | "cafe" | "food" => "🍽️",
+        "hotel" | "lodging" => "🏨",
+        "airport" => "🛫",
+        "document" | "documentsummary" | "article" => "📄",
+        _ => "📍",
+    }
+}
+
+fn query_db_track_points(
+    db_path: &Path,
+    track_stream_id: Option<&str>,
+    flight_id: Option<&str>,
+) -> Vec<(f64, f64, Option<f64>)> {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return Vec::new();
+    };
+    let store = kcats_db::lock_shared_store(&shared);
+    let mut pts: Vec<(i64, f64, f64, Option<f64>)> = Vec::new();
+
+    let parse_row = |props_str: String, row_ts: i64| -> Option<(i64, f64, f64, Option<f64>)> {
+        let it = item_from_properties_json(&props_str)?;
+        let e = extract_assoc_entries(&it)?;
+        let (lat, lon) = extract_item_lat_lon(&e)?;
+        let ts = e
+            .get("timestamp_ms")
+            .and_then(item_as_i64)
+            .unwrap_or(row_ts.saturating_mul(1000));
+        let heading = e
+            .get("heading_deg")
+            .or_else(|| e.get("heading"))
+            .and_then(item_as_f64);
+        Some((
+            ts,
+            crate::maps::clamp_mercator_lat(lat),
+            crate::maps::wrap_mercator_lon(lon),
+            heading,
+        ))
+    };
+
+    if let Some(sid) = track_stream_id.filter(|s| !s.is_empty()) {
+        if let Ok(mut stmt) = store.connection().prepare(
+            "SELECT properties, timestamp FROM current_nodes
+             WHERE _stream_id = ?1 AND type = 'Location'
+             ORDER BY timestamp ASC LIMIT 500",
+        ) {
+            if let Ok(rows) = stmt.query_map([sid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (p, t) in rows.flatten() {
+                    if let Some(pt) = parse_row(p, t) {
+                        pts.push(pt);
+                    }
+                }
+            }
+        }
+    }
+    if pts.is_empty() {
+        if let Some(fid) = flight_id.filter(|s| !s.is_empty()) {
+            if let Ok(mut stmt) = store.connection().prepare(
+                "SELECT properties, timestamp FROM current_nodes
+                 WHERE type = 'Location' AND json_extract(properties, '$.part_of') = ?1
+                 ORDER BY timestamp ASC LIMIT 500",
+            ) {
+                if let Ok(rows) = stmt.query_map([fid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for (p, t) in rows.flatten() {
+                        if let Some(pt) = parse_row(p, t) {
+                            pts.push(pt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pts.sort_by_key(|p| p.0);
+    pts.into_iter().map(|(_, la, lo, h)| (la, lo, h)).collect()
+}
+
+fn synthesize_marker_summary_markdown(
+    me: &BTreeMap<String, Item>,
+    lat: f64,
+    lon: f64,
+    citation_target: Option<&str>,
+) -> String {
+    if let Some(body) = me
+        .get("body")
+        .or_else(|| me.get("markdown"))
+        .or_else(|| me.get("description"))
+        .or_else(|| me.get("summary"))
+        .or_else(|| me.get("notes"))
+        .or_else(|| me.get("content"))
+        .or_else(|| me.get("text"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(cit) = citation_target {
+            let link = if cit.starts_with("subverse:") {
+                cit.to_string()
+            } else {
+                format!("subverse:{cit}")
+            };
+            return format!("{body}\n\n[Read linked article]({link})");
+        }
+        return body;
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("airline", "Airline"),
+        ("route", "Route"),
+        ("status", "Status"),
+        ("address", "Address"),
+        ("category", "Category"),
+        ("altitude_ft", "Altitude (ft)"),
+        ("ground_speed_kt", "Ground Speed (kt)"),
+        ("dep_gate", "Departure Gate"),
+        ("arr_gate", "Arrival Gate"),
+        ("arr_estimated", "Estimated Arrival"),
+        ("start_time", "Starts"),
+        ("phone", "Phone"),
+        ("email", "Email"),
+    ] {
+        if let Some(val) = me.get(key) {
+            let s = item_as_str(val)
+                .or_else(|| item_as_i64(val).map(|n| n.to_string()))
+                .or_else(|| item_as_f64(val).map(|f| format!("{f:.1}")))
+                .unwrap_or_default();
+            if !s.trim().is_empty() {
+                lines.push(format!("- **{label}:** {}", s.trim()));
+            }
+        }
+    }
+    lines.push(format!("- **Coordinates:** `{lat:.5}, {lon:.5}`"));
+    if let Some(cit) = citation_target {
+        let link = if cit.starts_with("subverse:") {
+            cit.to_string()
+        } else {
+            format!("subverse:{cit}")
+        };
+        lines.push(format!("\n[Read linked article]({link})"));
+    }
+    lines.join("\n")
 }

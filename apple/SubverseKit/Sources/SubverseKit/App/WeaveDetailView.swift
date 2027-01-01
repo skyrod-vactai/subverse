@@ -738,7 +738,14 @@ public struct WeaveDetailView: View {
                         activeIdentityResolution = res
                     }
                 }
-            }
+            },
+            onQueryMapTiles: { [node = runtime.node] query in
+                node?.mapViewportTiles(query: query) ?? []
+            },
+            onCloseMapViewport: { [node = runtime.node] mapId in
+                node?.closeMapViewport(mapId: mapId)
+            },
+            mapRevision: runtime.mapTileRevision
         )
     }
 

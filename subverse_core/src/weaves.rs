@@ -110,6 +110,7 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: Default::default(),
     };
     sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
     guard.weaves.insert("workspace".to_string(), workspace);
@@ -608,6 +609,7 @@ pub(crate) fn build_paused_custom_weave_instance(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: Default::default(),
     };
     sync_weave_intro_note(&mut inst);
     Ok(inst)
@@ -748,6 +750,7 @@ pub(crate) fn commit_launched_custom_weave_locked(
         for (_, ah) in prev.watched_inputs.drain() {
             ah.abort();
         }
+        release_weave_dynamic_streams_locked(&mut prev, guard);
         if let Some(Item::Task(old_t)) = prev.task_handle.take() {
             old_t.halt();
         }
@@ -873,6 +876,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         display_rx,
         ui_sink_opt,
         task_item,
+        dyn_state,
     ) = kcats_db::with_scoped_persona_root(
         effective_owner.clone(),
         kcats_p2p::with_scoped_writer_root(effective_writer_root, async {
@@ -1114,23 +1118,55 @@ pub(crate) async fn launch_custom_weave_instance_async(
                 (None, None)
             };
 
+            let (dyn_id_alloc, dyn_rx) = Handoff::unbounded_sink();
+            let dyn_tx = dyn_id_alloc.sender.clone();
+            let (rx_id_alloc, _) = Handoff::unbounded_sink();
+            let dyn_events_handoff = Handoff {
+                receiver: Some(dyn_rx),
+                sender: None,
+                bidirectional: false,
+                id: rx_id_alloc.id,
+            };
+            handoff_labels.insert(dyn_events_handoff.id, format!("{title} dynamic-in"));
+            let dyn_events_item = Item::Handoff(Box::new(dyn_events_handoff));
+            let display_item = Item::Handoff(Box::new(display_sink));
+            let local_in_item = prog_src_opt.map(|p| Item::Handoff(Box::new(p)));
+
+            let (internal_ctl, ctl_aborts) = crate::node_actor::build_internal_weave_control_assoc(
+                db_path,
+                &weave_id,
+                &title,
+                &resolved_inputs,
+                &resolved_outputs,
+                display_item.clone(),
+                local_in_item.clone(),
+                dyn_events_item.clone(),
+            );
+
             let mut ctx_pairs: Vec<(assoc::KeyItem, Item)> = vec![
                 (fit!("inputs"), List::derive_iter(resolved_inputs.clone()).fit()),
                 (fit!("outputs"), List::derive_iter(resolved_outputs.clone()).fit()),
-                (fit!("display"), Item::Handoff(Box::new(display_sink))),
+                (fit!("display"), display_item),
+                (fit!("dynamic-in"), dyn_events_item),
+                (fit!("control"), internal_ctl.clone()),
             ];
-            if let Some(prog_src) = prog_src_opt {
-                ctx_pairs.push((fit!("local-input"), Item::Handoff(Box::new(prog_src))));
+            if let Some(li_it) = local_in_item {
+                ctx_pairs.push((fit!("local-input"), li_it));
             }
             if let Some(ref pr) = publisher_root {
                 ctx_pairs.push((fit!("publisher-root"), pr.clone().fit()));
             }
             let ctx_assoc = assoc::Association::derive_iter(ctx_pairs).fit();
 
+            let tag_ns = weave_tag_namespace(&weave_id);
+            let mut tagged_dict = weave_dict.clone();
+            if !tagged_dict.modules.contains(&tag_ns) {
+                tagged_dict.modules.push(tag_ns);
+            }
             let mut launch_env = Environment {
                 stack: Default::default(),
                 program: Default::default(),
-                dictionary: weave_dict.clone(),
+                dictionary: tagged_dict,
             };
             launch_env.stack.push_front(ctx_assoc);
             launch_env.stack.push_front(resolved_prog);
@@ -1141,8 +1177,21 @@ pub(crate) async fn launch_custom_weave_instance_async(
             let task_item = match launch_env.stack.pop_front() {
                 Some(Item::Task(t)) => Item::Task(t),
                 other => {
+                    for ah in ctl_aborts {
+                        ah.abort();
+                    }
                     return Err(format!("Failed launching weave \"{title}\": {:?}", other));
                 }
+            };
+
+            let dyn_state = WeaveDynamicState {
+                tag_ns: Some(tag_ns),
+                effective_grant_owner: effective_owner.clone(),
+                dynamic_inputs: HashMap::new(),
+                dynamic_events_tx: dyn_tx,
+                internal_control_assoc: Some(internal_ctl),
+                external_control_assoc: None,
+                control_aborts: ctl_aborts,
             };
 
             Ok::<_, String>((
@@ -1153,6 +1202,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
                 display_rx,
                 ui_sink_opt,
                 task_item,
+                dyn_state,
             ))
         }),
     )
@@ -1234,6 +1284,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: dyn_state,
     };
     sync_weave_intro_note(&mut instance);
     Ok((instance, display_rx))
@@ -1246,6 +1297,65 @@ pub(crate) fn extract_read_cap_from_pipe(db_path: &Path, pipe_item: &Item, strea
         }
     }
     resolve_read_cap_from_spec(db_path, &stream_id.to_string().fit())
+}
+
+pub(crate) fn acquire_dynamic_stream_ref_locked(guard: &mut SessionInner, sid: &str) -> usize {
+    let e = guard.dynamic_stream_refs.entry(sid.to_string()).or_insert(0);
+    *e = e.saturating_add(1);
+    *e
+}
+
+/// Decrements `dynamic_stream_refs` for `sids` and returns the subset of stream IDs whose
+/// dynamic refcount dropped to `0` AND are not referenced by any other active weave's static
+/// `input_caps`, so the caller can safely invoke `kcats_p2p::stream_unfollow`.
+pub(crate) fn decrement_dynamic_stream_refs_locked(
+    guard: &mut SessionInner,
+    sids: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut unfollow = Vec::new();
+    for sid in sids {
+        let hit_zero = match guard.dynamic_stream_refs.get_mut(&sid) {
+            Some(cnt) if *cnt > 1 => {
+                *cnt -= 1;
+                false
+            }
+            Some(_) => {
+                guard.dynamic_stream_refs.remove(&sid);
+                true
+            }
+            None => false,
+        };
+        if hit_zero {
+            let held_statically = guard.weaves.values().any(|w| {
+                !w.is_paused && w.input_caps.iter().any(|c| c.stream_id == sid)
+            });
+            if !held_statically && !unfollow.contains(&sid) {
+                unfollow.push(sid);
+            }
+        }
+    }
+    unfollow
+}
+
+pub(crate) fn release_weave_dynamic_streams_locked(
+    w: &mut WeaveInstance,
+    guard: &mut SessionInner,
+) {
+    let released = w.dyn_ctl.abort_all_tasks();
+    if released.is_empty() {
+        return;
+    }
+    let to_unfollow = decrement_dynamic_stream_refs_locked(guard, released);
+    if !to_unfollow.is_empty() {
+        let peer_assoc = guard.peer_assoc.clone();
+        TOKIO_RT.spawn(async move {
+            for sid in to_unfollow {
+                let _ = kcats_p2p::stream_unfollow(peer_assoc.clone(), sid.fit())
+                    .into_future()
+                    .await;
+            }
+        });
+    }
 }
 
 pub(crate) fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<StreamReadCap> {
@@ -1983,6 +2093,7 @@ pub(crate) fn apply_persisted_weave_item_deferred(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: Default::default(),
     };
     sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
     let (watchers, links, pending_auto): (
@@ -2377,7 +2488,8 @@ pub(crate) fn pause_weave_locked(
         ah.abort();
     }
     let cat_defaults = guard.category_defaults.clone();
-    if let Some(w) = guard.weaves.get_mut(&wid) {
+    let mut paused_inst_opt = guard.weaves.remove(&wid);
+    if let Some(ref mut w) = paused_inst_opt {
         w.is_paused = true;
         if let Some(Item::Task(t)) = w.task_handle.take() {
             t.halt();
@@ -2385,7 +2497,12 @@ pub(crate) fn pause_weave_locked(
         for (_, ah) in w.watched_inputs.drain() {
             ah.abort();
         }
+        release_weave_dynamic_streams_locked(w, guard);
+        w.summary.source_count = w.input_caps.len() as u32;
         sync_weave_notify_summary(w, &cat_defaults);
+    }
+    if let Some(w) = paused_inst_opt {
+        guard.weaves.insert(wid.clone(), w);
     }
     if keys.provisioned {
         queue_weave_persist(keys, guard, &wid, pending_writes);
@@ -2617,6 +2734,7 @@ pub(crate) fn delete_weave_locked(
     for (_, ah) in removed.watched_inputs.drain() {
         ah.abort();
     }
+    release_weave_dynamic_streams_locked(&mut removed, guard);
     if let Some(Item::Task(t)) = removed.task_handle.take() {
         t.halt();
     }
@@ -2980,6 +3098,7 @@ pub(crate) fn ensure_peer_weave_locked(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: Default::default(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let (mut watchers, pending_links, pending_autos): (
@@ -3211,6 +3330,7 @@ pub(crate) fn ensure_group_weave_locked(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
+        dyn_ctl: Default::default(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> =

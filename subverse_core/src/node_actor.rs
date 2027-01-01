@@ -46,9 +46,37 @@ pub(crate) fn axiom_weave_node(env: &mut Environment) -> StepResult {
             return StepResult::Done;
         }
     };
-    let cap = node.inner.lock().unwrap().weave_node_cap_assoc.clone();
-    match cap {
-        Some(item) => env.stack.push_front(item),
+    let (base_cap, weave_ctl_opt) = {
+        let g = node.inner.lock().unwrap();
+        let ctl = g.weaves.values().find_map(|w| {
+            let tns = w.dyn_ctl.tag_ns?;
+            if env.dictionary.modules.contains(&tns) {
+                w.dyn_ctl.internal_control_assoc.clone()
+            } else {
+                None
+            }
+        });
+        (g.weave_node_cap_assoc.clone(), ctl)
+    };
+    match base_cap {
+        Some(item) => {
+            let out = if let Some(ctl) = weave_ctl_opt {
+                if let Some(mut entries) = extract_assoc_entries(&item) {
+                    entries.insert("weave".to_string(), ctl);
+                    assoc::Association::derive_iter(
+                        entries
+                            .into_iter()
+                            .map(|(k, v)| (key_item_from_str(&k), v)),
+                    )
+                    .fit()
+                } else {
+                    item
+                }
+            } else {
+                item
+            };
+            env.stack.push_front(out);
+        }
         None => subverse_axiom_err(
             env,
             "node",
@@ -262,6 +290,23 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         handle_weaves_enable_battery,
     );
 
+    let weaves_control =
+        spawn_single_pipe(&weak, &mut aborts, "weaves/control", handle_weaves_control);
+    let weaves_inputs =
+        spawn_single_pipe(&weak, &mut aborts, "weaves/inputs", handle_weaves_inputs);
+    let weaves_add_input = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "weaves/add-input",
+        handle_weaves_add_input,
+    );
+    let weaves_remove_input = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "weaves/remove-input",
+        handle_weaves_remove_input,
+    );
+
     let jobs_start = spawn_single_pipe(&weak, &mut aborts, "weaves/jobs/start", handle_jobs_start);
     let jobs_list = spawn_stream_pipe(&weak, &mut aborts, "weaves/jobs/list", handle_jobs_list);
     let jobs_stop = spawn_single_pipe(&weak, &mut aborts, "weaves/jobs/stop", handle_jobs_stop);
@@ -274,6 +319,10 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let weaves_assoc = assoc_from_pairs(vec![
         ("list", weaves_list),
         ("new", weaves_new),
+        ("control", weaves_control),
+        ("inputs", weaves_inputs),
+        ("add-input", weaves_add_input),
+        ("remove-input", weaves_remove_input),
         ("input", weaves_input),
         ("output", weaves_output),
         ("send", weaves_send),
@@ -485,8 +534,35 @@ fn has_writable_keyring_in_store(db_path: &Path, stream_id: &str) -> bool {
         })
 }
 
-async fn open_public_profile_stream(node: &Arc<SubverseNode>) -> Result<Item, String> {
-    let keys = node.keys_snapshot();
+fn resolve_persona_keys_from_entries(
+    node: &Arc<SubverseNode>,
+    entries: Option<&BTreeMap<String, Item>>,
+    op: &str,
+) -> Result<NodeKeys, String> {
+    if let Some(addr) = entries
+        .and_then(|e| {
+            e.get("persona")
+                .or_else(|| e.get("persona-address"))
+                .or_else(|| e.get("persona_address"))
+        })
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let guard = node.inner.lock().unwrap();
+        return guard
+            .personas_keys
+            .get(&addr)
+            .cloned()
+            .ok_or_else(|| format!("{op}: unknown persona '{addr}' on this node"));
+    }
+    Ok(node.keys_snapshot())
+}
+
+async fn open_public_profile_stream(
+    node: &Arc<SubverseNode>,
+    keys: &NodeKeys,
+) -> Result<Item, String> {
     if !keys.provisioned || keys.device_slot_hex.is_empty() {
         return Err("Complete key setup before opening public stream.".to_string());
     }
@@ -535,9 +611,9 @@ async fn open_public_profile_stream(node: &Arc<SubverseNode>) -> Result<Item, St
 
 async fn open_keyed_stream(
     node: &Arc<SubverseNode>,
+    keys: &NodeKeys,
     entries: &BTreeMap<String, Item>,
 ) -> Result<Item, String> {
-    let keys = node.keys_snapshot();
     if !keys.provisioned {
         return Err("Complete key setup before opening a keyed stream.".to_string());
     }
@@ -565,7 +641,7 @@ async fn open_keyed_stream(
 
     for (k, v) in entries {
         match k.as_str() {
-            "key" | "role" => {}
+            "key" | "role" | "persona" | "persona-address" | "persona_address" => {}
             "title" => {
                 title_opt = item_as_str(v).filter(|s| !s.trim().is_empty());
             }
@@ -684,23 +760,25 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
 
     // 2. Association: public role, built-in Vault role, keyed stream, existing StreamMeta/record reopen, or new stream metadata.
     if let Some(entries) = extract_assoc_entries(&arg) {
+        let keys = resolve_persona_keys_from_entries(&node, Some(&entries), "streams/open")?;
+        let writer_scope = keys.provisioned.then(|| keys.root_address.clone());
         if let Some(role_raw) = entries.get("role").and_then(item_as_str) {
             let role_clean = role_raw.trim().to_ascii_lowercase();
             if role_clean == "public" {
-                return open_public_profile_stream(&node).await;
+                return open_public_profile_stream(&node, &keys).await;
             }
             if DEFAULT_ROLES.contains(&role_clean.as_str())
                 && !entries.contains_key("key")
                 && !entries.contains_key("secret")
             {
-                return open_builtin_role_stream(&node, &role_clean).await;
+                return open_builtin_role_stream(&node, &keys, &role_clean).await;
             }
         }
         if entries.contains_key("key")
             || entries.contains_key("role")
             || entries.contains_key("secret")
         {
-            return open_keyed_stream(&node, &entries).await;
+            return open_keyed_stream(&node, &keys, &entries).await;
         }
         // Reopen existing stream from StreamMeta or Stream descriptor (`stream_id` / `stream-id` / `id`).
         let explicit_sid = entries
@@ -741,6 +819,7 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
         }
         let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
             .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "persona" | "persona-address" | "persona_address"))
             .map(|(k, v)| (key_item_from_str(k), v.clone()))
             .collect();
         if !entries.contains_key("type") {
@@ -796,8 +875,11 @@ async fn open_new_stream_with_meta(
     Ok(stream_in)
 }
 
-async fn open_builtin_role_stream(node: &Arc<SubverseNode>, role: &str) -> Result<Item, String> {
-    let keys = node.keys_snapshot();
+async fn open_builtin_role_stream(
+    node: &Arc<SubverseNode>,
+    keys: &NodeKeys,
+    role: &str,
+) -> Result<Item, String> {
     if !keys.provisioned {
         return Err(format!("Complete key setup before opening role stream '{role}'."));
     }
@@ -805,13 +887,13 @@ async fn open_builtin_role_stream(node: &Arc<SubverseNode>, role: &str) -> Resul
         let mut guard = node.inner.lock().unwrap();
         let mut vault_writes = Vec::new();
         let target_keys = if is_global_vault_role(role) {
-            resolve_anchor_keys(&guard, &keys).unwrap_or_else(|| keys.clone())
+            resolve_anchor_keys(&guard, keys).unwrap_or_else(|| keys.clone())
         } else {
             keys.clone()
         };
         if is_global_vault_role(role) {
             ensure_role_output_registered_locked(
-                &keys,
+                keys,
                 &mut guard,
                 Some(role),
                 &mut vault_writes,
@@ -927,7 +1009,7 @@ async fn handle_weaves_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<I
             (fit!("local-input?"), w.summary.has_local_input.fit()),
             (
                 fit!("source_count"),
-                Item::Int(w.input_caps.len().max(1) as i64),
+                Item::Int((w.input_caps.len() + w.dyn_ctl.dynamic_inputs.len()).max(1) as i64),
             ),
         ];
         if let Some(ref pr) = w.peer_root {
@@ -970,6 +1052,18 @@ async fn handle_weaves_input(node: Arc<SubverseNode>, raw_wid: Item) -> Result<I
 }
 
 async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let arg_entries = extract_assoc_entries(&arg);
+    let acting_keys = resolve_persona_keys_from_entries(&node, arg_entries.as_ref(), "weaves/send")?;
+    let explicit_persona = arg_entries
+        .as_ref()
+        .and_then(|e| {
+            e.get("persona")
+                .or_else(|| e.get("persona-address"))
+                .or_else(|| e.get("persona_address"))
+        })
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (wid_item, raw_payload) = extract_pair_arg(
         arg,
         "weaves/send",
@@ -978,21 +1072,23 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
     )?;
     let wid_q = item_as_str(&wid_item)
         .ok_or_else(|| "weaves/send requires a weave_id or title string.".to_string())?;
-    let active_keys = node.keys_snapshot();
-    if active_keys.provisioned {
+    if acting_keys.provisioned {
         let needs_pub = {
             let g = node.inner.lock().unwrap();
+            let eff_root = explicit_persona
+                .as_deref()
+                .unwrap_or(g.active_root_address.as_str());
             lookup_weave_id_for_active(&g, &wid_q)
                 .and_then(|wid| g.weaves.get(&wid))
                 .is_some_and(|w| {
-                    is_weave_writable_by(w, &g.active_root_address)
+                    is_weave_writable_by(w, eff_root)
                         && w.kind != WeaveKind::Custom
                         && w.kind != WeaveKind::Workspace
                 })
         };
         if needs_pub {
             let n = node.clone();
-            let root = active_keys.root_address.clone();
+            let root = acting_keys.root_address.clone();
             tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
                 .await
                 .map_err(|e| format!("task join error: {e}"))??;
@@ -1010,8 +1106,10 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
         let peer_assoc = guard.peer_assoc.clone();
         let wid = lookup_weave_id_for_active(&guard, &wid_q)
             .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
-        ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)?;
-        let active_root = guard.active_root_address.clone();
+        let active_root = explicit_persona
+            .clone()
+            .unwrap_or_else(|| guard.active_root_address.clone());
+        ensure_weave_writable_by_active(&guard, &active_root, &wid)?;
         let (is_custom, has_local_input, wrap_local_input, title, custom_tx, focus_id) = {
             let w = guard
                 .weaves
@@ -1661,6 +1759,845 @@ async fn handle_weaves_room(node: Arc<SubverseNode>, raw_room: Item) -> Result<I
     join_room_async(node, raw_room).await
 }
 
+fn spawn_db_single_pipe<F, Fut>(
+    db_path: PathBuf,
+    aborts: &mut Vec<AbortHandle>,
+    op: &'static str,
+    handler: F,
+) -> Item
+where
+    F: Fn(Arc<SubverseNode>, Item) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Item, String>> + Send + 'static,
+{
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let handler = Arc::new(handler);
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let (arg, reply_tx) = extract_pipe_request(raw);
+            let Ok(node) = lookup_node_by_db_path(&db_path) else {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send_async(node_error_item(op, "SubverseNode stopped")).await;
+                }
+                break;
+            };
+            let h = handler.clone();
+            TOKIO_RT.spawn(async move {
+                let item = match h(node, arg).await {
+                    Ok(v) => v,
+                    Err(msg) => node_error_item(op, msg),
+                };
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send_async(item).await;
+                }
+            });
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
+fn spawn_db_stream_pipe<F, Fut>(
+    db_path: PathBuf,
+    aborts: &mut Vec<AbortHandle>,
+    op: &'static str,
+    handler: F,
+) -> Item
+where
+    F: Fn(Arc<SubverseNode>, Item) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<Item>, String>> + Send + 'static,
+{
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let handler = Arc::new(handler);
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let (arg, reply_tx) = extract_pipe_request(raw);
+            let Ok(node) = lookup_node_by_db_path(&db_path) else {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send_async(node_error_item(op, "SubverseNode stopped")).await;
+                }
+                break;
+            };
+            let h = handler.clone();
+            TOKIO_RT.spawn(async move {
+                match h(node, arg).await {
+                    Ok(items) => {
+                        if let Some(tx) = reply_tx {
+                            for it in items {
+                                if tx.send_async(it).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(tx) = reply_tx {
+                            let _ = tx.send_async(node_error_item(op, msg)).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
+fn collect_input_target_items(target: &Item, out: &mut Vec<Item>) {
+    match target {
+        Item::Set(set) => {
+            for elem in set.iter() {
+                collect_input_target_items(&Item::derive(elem.clone()), out);
+            }
+        }
+        Item::List(list) if extract_assoc_entries(target).is_none() => {
+            for elem in list.iter() {
+                collect_input_target_items(elem, out);
+            }
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+fn resolve_dynamic_read_cap(db_path: &Path, item: &Item) -> Option<StreamReadCap> {
+    match item {
+        Item::StreamIn(ref s_in) => extract_read_cap_from_pipe(db_path, item, &s_in.stream_id),
+        other => StreamReadCap::from_item(other).or_else(|| {
+            let norm = normalize_pairlist_spec(other.clone());
+            resolve_read_cap_from_spec(db_path, &norm)
+        }),
+    }
+}
+
+fn read_cap_to_stream_item(cap: &StreamReadCap) -> Item {
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Stream")),
+        (fit!("id"), cap.stream_id.clone().fit()),
+        (fit!("encrypted"), cap.key.is_some().fit()),
+    ];
+    if !cap.pubkey.is_empty() {
+        pairs.push((fit!("pubkey"), cap.pubkey.clone().fit()));
+    }
+    if let Some(sh) = cap.script_hash {
+        pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+    }
+    if let Some(rid) = cap.root_id {
+        pairs.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(k) = cap.key {
+        pairs.push((fit!("key"), k.to_vec().fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
+}
+
+pub(crate) async fn weave_list_inputs_for_id(
+    node: Arc<SubverseNode>,
+    wid: &str,
+) -> Result<Item, String> {
+    let guard = node.inner.lock().unwrap();
+    let w = guard
+        .weaves
+        .get(wid)
+        .ok_or_else(|| format!("Weave '{wid}' not found."))?;
+    let mut items: Vec<Item> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for cap in &w.input_caps {
+        if seen.insert(cap.stream_id.clone()) {
+            let mut it = read_cap_to_stream_item(cap);
+            if let Some(mut e) = extract_assoc_entries(&it) {
+                e.insert("dynamic?".to_string(), false.fit());
+                it = assoc::Association::derive_iter(
+                    e.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+                )
+                .fit();
+            }
+            items.push(it);
+        }
+    }
+    for (sid, (cap, _)) in &w.dyn_ctl.dynamic_inputs {
+        if seen.insert(sid.clone()) {
+            let mut it = read_cap_to_stream_item(cap);
+            if let Some(mut e) = extract_assoc_entries(&it) {
+                e.insert("dynamic?".to_string(), true.fit());
+                it = assoc::Association::derive_iter(
+                    e.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+                )
+                .fit();
+            }
+            items.push(it);
+        }
+    }
+    Ok(List::derive_iter(items).fit())
+}
+
+pub(crate) async fn weave_add_dynamic_inputs_for_id(
+    node: Arc<SubverseNode>,
+    wid: &str,
+    target: Item,
+    check_active_permission: bool,
+) -> Result<Item, String> {
+    let mut raw_targets = Vec::new();
+    collect_input_target_items(&target, &mut raw_targets);
+    if raw_targets.is_empty() {
+        return Err("inputs/add expects at least one Stream capability or ID.".to_string());
+    }
+
+    let mut caps_to_add = Vec::new();
+    for raw in &raw_targets {
+        let cap = resolve_dynamic_read_cap(&node.db_path, raw).ok_or_else(|| {
+            format!("inputs/add could not resolve Stream capability from {}", raw.emit())
+        })?;
+        if !caps_to_add
+            .iter()
+            .any(|c: &StreamReadCap| c.stream_id == cap.stream_id)
+        {
+            caps_to_add.push(cap);
+        }
+    }
+
+    let (peer_assoc, grant_owner, dyn_tx_opt, newly_needed) = {
+        let mut guard = node.inner.lock().unwrap();
+        if check_active_permission {
+            ensure_weave_writable_by_active(&guard, &guard.active_root_address, wid)?;
+        }
+        let peer_assoc = guard.peer_assoc.clone();
+        let Some(w) = guard.weaves.get(wid) else {
+            return Err(format!("Weave '{wid}' not found."));
+        };
+        if w.is_paused {
+            return Err(format!("Weave '{wid}' is paused."));
+        }
+        let grant_owner = w
+            .dyn_ctl
+            .effective_grant_owner
+            .clone()
+            .or_else(|| w.owner_root.clone());
+        let dyn_tx_opt = w.dyn_ctl.dynamic_events_tx.clone();
+        let mut needed = Vec::new();
+        for cap in caps_to_add {
+            let already = w.input_caps.iter().any(|c| c.stream_id == cap.stream_id)
+                || w.dyn_ctl.dynamic_inputs.contains_key(&cap.stream_id);
+            if !already {
+                needed.push(cap);
+            }
+        }
+        for cap in &needed {
+            let _ = acquire_dynamic_stream_ref_locked(&mut guard, &cap.stream_id);
+        }
+        (peer_assoc, grant_owner, dyn_tx_opt, needed)
+    };
+
+    if newly_needed.is_empty() {
+        return Ok(List::new().fit());
+    }
+
+    let mut installed: Vec<(StreamReadCap, AbortHandle)> = Vec::new();
+    let mut failed_sids: Vec<String> = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    for cap in newly_needed {
+        let sid = cap.stream_id.clone();
+        if grant_owner.is_none() {
+            let _ = register_read_cap_in_store(&node.db_path, &cap);
+        } else if let Some(ref own) = grant_owner {
+            let _ = register_read_cap_in_store(&node.db_path, &cap);
+            grant_stream_to_persona(&node.db_path, own, &sid);
+        }
+        let watch_spec = cap.to_watch_spec(0, true);
+        let watched_res = kcats_db::with_scoped_persona_root(
+            grant_owner.clone(),
+            follow_and_watch_stream_nodes(&node.db_path, peer_assoc.clone(), watch_spec, &sid, 0),
+        )
+        .await;
+        match watched_res {
+            Ok(gw) => {
+                let tx_clone = dyn_tx_opt.clone();
+                let sid_for_pump = sid.clone();
+                let jh = TOKIO_RT.spawn(async move {
+                    while let Ok(it) = gw.receiver.recv_async().await {
+                        if !axiom::is_truthy(&it) {
+                            continue;
+                        }
+                        if let Some(ref tx) = tx_clone {
+                            let env_item: Item = assoc::Association::derive_iter([
+                                (fit!("stream_id"), sid_for_pump.clone().fit()),
+                                (fit!("item"), it),
+                            ])
+                            .fit();
+                            if tx.send_async(env_item).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                });
+                installed.push((cap, jh.abort_handle()));
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                failed_sids.push(sid);
+            }
+        }
+    }
+
+    let (added_items, unfollow_failed) = {
+        let mut guard = node.inner.lock().unwrap();
+        let unfollow_failed = decrement_dynamic_stream_refs_locked(&mut guard, failed_sids);
+        let mut out_items = Vec::new();
+        let mut extra_orphans = Vec::new();
+        if let Some(w) = guard.weaves.get_mut(wid) {
+            if w.is_paused {
+                for (cap, ah) in installed {
+                    ah.abort();
+                    extra_orphans.push(cap.stream_id);
+                }
+            } else {
+                for (cap, ah) in installed {
+                    if w.dyn_ctl.dynamic_inputs.contains_key(&cap.stream_id) {
+                        ah.abort();
+                        extra_orphans.push(cap.stream_id);
+                    } else {
+                        out_items.push(read_cap_to_stream_item(&cap));
+                        w.dyn_ctl
+                            .dynamic_inputs
+                            .insert(cap.stream_id.clone(), (cap, ah));
+                    }
+                }
+                w.summary.source_count =
+                    (w.input_caps.len() + w.dyn_ctl.dynamic_inputs.len()) as u32;
+            }
+        } else {
+            for (cap, ah) in installed {
+                ah.abort();
+                extra_orphans.push(cap.stream_id);
+            }
+        }
+        let mut uf = unfollow_failed;
+        uf.extend(decrement_dynamic_stream_refs_locked(&mut guard, extra_orphans));
+        (out_items, uf)
+    };
+
+    for sid in unfollow_failed {
+        let _ = kcats_p2p::stream_unfollow(peer_assoc.clone(), sid.fit())
+            .into_future()
+            .await;
+    }
+
+    if added_items.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    } else {
+        node.host.on_event(NodeEvent::WeaveUpdated {
+            weave_id: wid.to_string(),
+        });
+    }
+    Ok(List::derive_iter(added_items).fit())
+}
+
+pub(crate) async fn weave_remove_dynamic_inputs_for_id(
+    node: Arc<SubverseNode>,
+    wid: &str,
+    target: Item,
+    check_active_permission: bool,
+) -> Result<Item, String> {
+    let remove_all = matches!(&target, Item::Word(w) if w.data.as_str() == "✅" || w.data.as_str() == "all")
+        || item_as_str(&target).is_some_and(|s| s.trim().eq_ignore_ascii_case("all"));
+    let mut target_sids: Vec<String> = Vec::new();
+    if !remove_all {
+        let mut raw_items = Vec::new();
+        collect_input_target_items(&target, &mut raw_items);
+        for raw in &raw_items {
+            if let Some(s) = item_as_str(raw) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    target_sids.push(t.to_string());
+                    continue;
+                }
+            }
+            if let Some(e) = extract_assoc_entries(raw) {
+                if let Some(sid) = e
+                    .get("id")
+                    .or_else(|| e.get("stream_id"))
+                    .or_else(|| e.get("stream-id"))
+                    .and_then(item_as_str)
+                {
+                    target_sids.push(sid);
+                    continue;
+                }
+            }
+            if let Item::StreamIn(ref s_in) = raw {
+                target_sids.push(s_in.stream_id.clone());
+            }
+        }
+        if target_sids.is_empty() {
+            return Err(
+                "inputs/remove expects a Stream capability, stream_id string, list, or \"all\"."
+                    .to_string(),
+            );
+        }
+    }
+
+    let (peer_assoc, removed_count, to_unfollow) = {
+        let mut guard = node.inner.lock().unwrap();
+        if check_active_permission {
+            ensure_weave_writable_by_active(&guard, &guard.active_root_address, wid)?;
+        }
+        let peer_assoc = guard.peer_assoc.clone();
+        let mut removed_sids = Vec::new();
+        {
+            let w = guard
+                .weaves
+                .get_mut(wid)
+                .ok_or_else(|| format!("Weave '{wid}' not found."))?;
+            if remove_all {
+                for (sid, (_cap, ah)) in w.dyn_ctl.dynamic_inputs.drain() {
+                    ah.abort();
+                    removed_sids.push(sid);
+                }
+            } else {
+                for sid in &target_sids {
+                    if let Some((_cap, ah)) = w.dyn_ctl.dynamic_inputs.remove(sid) {
+                        ah.abort();
+                        removed_sids.push(sid.clone());
+                    }
+                }
+            }
+            w.summary.source_count =
+                (w.input_caps.len() + w.dyn_ctl.dynamic_inputs.len()) as u32;
+        }
+        let count = removed_sids.len();
+        let uf = decrement_dynamic_stream_refs_locked(&mut guard, removed_sids);
+        (peer_assoc, count, uf)
+    };
+
+    for sid in to_unfollow {
+        let _ = kcats_p2p::stream_unfollow(peer_assoc.clone(), sid.fit())
+            .into_future()
+            .await;
+    }
+    if removed_count > 0 {
+        node.host.on_event(NodeEvent::WeaveUpdated {
+            weave_id: wid.to_string(),
+        });
+    }
+    Ok(Item::Int(removed_count as i64))
+}
+
+async fn weave_status_item_for_id(node: Arc<SubverseNode>, wid: &str) -> Result<Item, String> {
+    let rows = handle_weaves_list(node, Item::Nothing).await?;
+    for row in rows {
+        if let Some(e) = extract_assoc_entries(&row) {
+            if e.get("weave_id").and_then(item_as_str).as_deref() == Some(wid) {
+                return Ok(row);
+            }
+        }
+    }
+    Err(format!("Weave '{wid}' not found."))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_internal_weave_control_assoc(
+    db_path: &Path,
+    weave_id: &str,
+    title: &str,
+    static_inputs: &[Item],
+    static_outputs: &[Item],
+    display_pipe: Item,
+    local_input_rx_pipe: Option<Item>,
+    dynamic_events_pipe: Item,
+) -> (Item, Vec<AbortHandle>) {
+    let mut aborts = Vec::new();
+    let db = db_path.to_path_buf();
+
+    let wid1 = weave_id.to_string();
+    let in_list = spawn_db_single_pipe(db.clone(), &mut aborts, "weave/inputs/list", move |n, _| {
+        let w = wid1.clone();
+        async move { weave_list_inputs_for_id(n, &w).await }
+    });
+    let wid2 = weave_id.to_string();
+    let in_add = spawn_db_single_pipe(db.clone(), &mut aborts, "weave/inputs/add", move |n, arg| {
+        let w = wid2.clone();
+        async move { weave_add_dynamic_inputs_for_id(n, &w, arg, false).await }
+    });
+    let wid3 = weave_id.to_string();
+    let in_rem =
+        spawn_db_single_pipe(db.clone(), &mut aborts, "weave/inputs/remove", move |n, arg| {
+            let w = wid3.clone();
+            async move { weave_remove_dynamic_inputs_for_id(n, &w, arg, false).await }
+        });
+
+    let inputs_assoc = assoc_from_pairs(vec![
+        ("static", List::derive_iter(static_inputs.to_vec()).fit()),
+        ("list", in_list),
+        ("add", in_add),
+        ("remove", in_rem),
+        ("events", dynamic_events_pipe),
+    ]);
+
+    let primary_out = static_outputs.first().cloned().unwrap_or(Item::Nothing);
+    let outputs_assoc = assoc_from_pairs(vec![
+        ("static", List::derive_iter(static_outputs.to_vec()).fit()),
+        ("primary", primary_out),
+    ]);
+
+    let wid_sg = weave_id.to_string();
+    let scope_get = spawn_db_single_pipe(db.clone(), &mut aborts, "weave/scope/get", move |n, _| {
+        let w = wid_sg.clone();
+        async move { handle_weaves_scope(n, w.fit()).await }
+    });
+    let wid_sf = weave_id.to_string();
+    let scope_focus =
+        spawn_db_single_pipe(db.clone(), &mut aborts, "weave/scope/focus", move |n, arg| {
+            let w = wid_sf.clone();
+            async move {
+                let req = assoc::Association::derive_iter([
+                    (fit!("weave"), w.fit()),
+                    (fit!("focus"), arg),
+                ])
+                .fit();
+                handle_weaves_focus(n, req).await
+            }
+        });
+    let wid_sp = weave_id.to_string();
+    let scope_pop = spawn_db_single_pipe(db.clone(), &mut aborts, "weave/scope/pop", move |n, _| {
+        let w = wid_sp.clone();
+        async move {
+            let req = assoc::Association::derive_iter([
+                (fit!("weave"), w.fit()),
+                (fit!("pop"), true.fit()),
+            ])
+            .fit();
+            handle_weaves_focus(n, req).await
+        }
+    });
+    let wid_sm = weave_id.to_string();
+    let scope_mode =
+        spawn_db_single_pipe(db.clone(), &mut aborts, "weave/scope/mode", move |n, arg| {
+            let w = wid_sm.clone();
+            async move {
+                let req = assoc::Association::derive_iter([
+                    (fit!("weave"), w.fit()),
+                    (fit!("mode"), arg),
+                ])
+                .fit();
+                handle_weaves_focus(n, req).await
+            }
+        });
+    let scope_assoc = assoc_from_pairs(vec![
+        ("get", scope_get),
+        ("focus", scope_focus),
+        ("pop", scope_pop),
+        ("mode", scope_mode),
+    ]);
+
+    let wid_it = weave_id.to_string();
+    let items_pipe = spawn_db_stream_pipe(db.clone(), &mut aborts, "weave/items", move |n, _| {
+        let w = wid_it.clone();
+        async move { handle_weaves_items(n, w.fit()).await }
+    });
+
+    let wid_st = weave_id.to_string();
+    let status_pipe =
+        spawn_db_single_pipe(db, &mut aborts, "weave/lifecycle/status", move |n, _| {
+            let w = wid_st.clone();
+            async move { weave_status_item_for_id(n, &w).await }
+        });
+    let lifecycle_assoc = assoc_from_pairs(vec![("status", status_pipe)]);
+
+    let ctl = assoc_from_pairs(vec![
+        ("type", fit!("WeaveControl")),
+        ("id", weave_id.to_string().fit()),
+        ("title", title.to_string().fit()),
+        ("display", display_pipe),
+        (
+            "local-input",
+            local_input_rx_pipe.unwrap_or(Item::Nothing),
+        ),
+        ("inputs", inputs_assoc),
+        ("outputs", outputs_assoc),
+        ("scope", scope_assoc),
+        ("items", items_pipe),
+        ("lifecycle", lifecycle_assoc),
+    ]);
+    (ctl, aborts)
+}
+
+fn build_external_weave_control_for_instance(
+    node: &Arc<SubverseNode>,
+    wid: &str,
+    title: &str,
+    static_caps: &[StreamReadCap],
+    writable: bool,
+    has_local_input: bool,
+    has_persisted_output: bool,
+) -> (Item, Vec<AbortHandle>) {
+    let weak = Arc::downgrade(node);
+    let mut aborts = Vec::new();
+
+    let static_items: Vec<Item> = static_caps.iter().map(read_cap_to_stream_item).collect();
+    let wid_l = wid.to_string();
+    let in_list = spawn_single_pipe(&weak, &mut aborts, "weave/inputs/list", move |n, _| {
+        let w = wid_l.clone();
+        async move { weave_list_inputs_for_id(n, &w).await }
+    });
+    let in_add = if writable {
+        let wid_a = wid.to_string();
+        spawn_single_pipe(&weak, &mut aborts, "weave/inputs/add", move |n, arg| {
+            let w = wid_a.clone();
+            async move { weave_add_dynamic_inputs_for_id(n, &w, arg, true).await }
+        })
+    } else {
+        Item::Nothing
+    };
+    let in_rem = if writable {
+        let wid_r = wid.to_string();
+        spawn_single_pipe(&weak, &mut aborts, "weave/inputs/remove", move |n, arg| {
+            let w = wid_r.clone();
+            async move { weave_remove_dynamic_inputs_for_id(n, &w, arg, true).await }
+        })
+    } else {
+        Item::Nothing
+    };
+    let inputs_assoc = assoc_from_pairs(vec![
+        ("static", List::derive_iter(static_items).fit()),
+        ("list", in_list),
+        ("add", in_add),
+        ("remove", in_rem),
+        ("events", Item::Nothing),
+    ]);
+
+    let out_primary = if writable && has_persisted_output {
+        let wid_o = wid.to_string();
+        spawn_single_pipe(&weak, &mut aborts, "weave/outputs/primary", move |n, _| {
+            let w = wid_o.clone();
+            async move { handle_weaves_output(n, w.fit()).await }
+        })
+    } else {
+        Item::Nothing
+    };
+    let outputs_assoc = assoc_from_pairs(vec![("primary", out_primary)]);
+
+    let send_pipe = if writable && has_local_input {
+        let wid_snd = wid.to_string();
+        spawn_single_pipe(&weak, &mut aborts, "weave/send", move |n, payload| {
+            let w = wid_snd.clone();
+            async move {
+                let req = assoc::Association::derive_iter([
+                    (fit!("weave_id"), w.fit()),
+                    (fit!("payload"), payload),
+                ])
+                .fit();
+                handle_weaves_send(n, req).await
+            }
+        })
+    } else {
+        Item::Nothing
+    };
+
+    let wid_sg = wid.to_string();
+    let scope_get = spawn_single_pipe(&weak, &mut aborts, "weave/scope/get", move |n, _| {
+        let w = wid_sg.clone();
+        async move { handle_weaves_scope(n, w.fit()).await }
+    });
+    let wid_sf = wid.to_string();
+    let scope_focus =
+        spawn_single_pipe(&weak, &mut aborts, "weave/scope/focus", move |n, arg| {
+            let w = wid_sf.clone();
+            async move {
+                let req = assoc::Association::derive_iter([
+                    (fit!("weave"), w.fit()),
+                    (fit!("focus"), arg),
+                ])
+                .fit();
+                handle_weaves_focus(n, req).await
+            }
+        });
+    let wid_sp = wid.to_string();
+    let scope_pop = spawn_single_pipe(&weak, &mut aborts, "weave/scope/pop", move |n, _| {
+        let w = wid_sp.clone();
+        async move {
+            let req = assoc::Association::derive_iter([
+                (fit!("weave"), w.fit()),
+                (fit!("pop"), true.fit()),
+            ])
+            .fit();
+            handle_weaves_focus(n, req).await
+        }
+    });
+    let wid_sm = wid.to_string();
+    let scope_mode =
+        spawn_single_pipe(&weak, &mut aborts, "weave/scope/mode", move |n, arg| {
+            let w = wid_sm.clone();
+            async move {
+                let req = assoc::Association::derive_iter([
+                    (fit!("weave"), w.fit()),
+                    (fit!("mode"), arg),
+                ])
+                .fit();
+                handle_weaves_focus(n, req).await
+            }
+        });
+    let scope_assoc = assoc_from_pairs(vec![
+        ("get", scope_get),
+        ("focus", scope_focus),
+        ("pop", scope_pop),
+        ("mode", scope_mode),
+    ]);
+
+    let wid_it = wid.to_string();
+    let items_pipe = spawn_stream_pipe(&weak, &mut aborts, "weave/items", move |n, _| {
+        let w = wid_it.clone();
+        async move { handle_weaves_items(n, w.fit()).await }
+    });
+
+    let wid_np = wid.to_string();
+    let notify_policy_pipe =
+        spawn_single_pipe(&weak, &mut aborts, "weave/notify/policy", move |n, prog| {
+            let w = wid_np.clone();
+            async move {
+                let pair = List::derive_iter([w.fit(), prog]).fit();
+                handle_notify_policy_swap(n, pair).await
+            }
+        });
+    let notify_assoc = assoc_from_pairs(vec![("policy", notify_policy_pipe)]);
+
+    let wid_st = wid.to_string();
+    let status_pipe =
+        spawn_single_pipe(&weak, &mut aborts, "weave/lifecycle/status", move |n, _| {
+            let w = wid_st.clone();
+            async move { weave_status_item_for_id(n, &w).await }
+        });
+    let wid_pa = wid.to_string();
+    let pause_pipe =
+        spawn_single_pipe(&weak, &mut aborts, "weave/lifecycle/pause", move |n, _| {
+            let w = wid_pa.clone();
+            async move { handle_weaves_pause(n, w.fit()).await }
+        });
+    let wid_re = wid.to_string();
+    let resume_pipe =
+        spawn_single_pipe(&weak, &mut aborts, "weave/lifecycle/resume", move |n, _| {
+            let w = wid_re.clone();
+            async move { handle_weaves_resume(n, w.fit()).await }
+        });
+    let lifecycle_assoc = assoc_from_pairs(vec![
+        ("status", status_pipe),
+        ("pause", pause_pipe),
+        ("resume", resume_pipe),
+    ]);
+
+    let ctl = assoc_from_pairs(vec![
+        ("type", fit!("WeaveControl")),
+        ("id", wid.to_string().fit()),
+        ("title", title.to_string().fit()),
+        ("display", items_pipe.clone()),
+        ("local-input", send_pipe.clone()),
+        ("send", send_pipe),
+        ("inputs", inputs_assoc),
+        ("outputs", outputs_assoc),
+        ("scope", scope_assoc),
+        ("items", items_pipe),
+        ("notify", notify_assoc),
+        ("lifecycle", lifecycle_assoc),
+    ]);
+    (ctl, aborts)
+}
+
+async fn handle_weaves_control(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = if matches!(raw_wid, Item::Nothing) || !axiom::is_truthy(&raw_wid) {
+        "workspace".to_string()
+    } else {
+        item_as_str(&raw_wid)
+            .ok_or_else(|| "weaves/control requires a weave_id or title string.".to_string())?
+    };
+    let mut guard = node.inner.lock().unwrap();
+    let wid = lookup_weave_id_for_active(&guard, &wid_q)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    let active_root = guard.active_root_address.clone();
+    let (title, static_caps, writable, has_li, has_out) = {
+        let w = guard
+            .weaves
+            .get(&wid)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let wr = is_weave_writable_by(w, &active_root);
+        if wr {
+            if let Some(ref cached) = w.dyn_ctl.external_control_assoc {
+                return Ok(cached.clone());
+            }
+        }
+        (
+            w.summary.title.clone(),
+            w.input_caps.clone(),
+            wr,
+            w.summary.has_local_input,
+            weave_has_persisted_reply_output(w),
+        )
+    };
+    let (ctl, aborts) = build_external_weave_control_for_instance(
+        &node,
+        &wid,
+        &title,
+        &static_caps,
+        writable,
+        has_li,
+        has_out,
+    );
+    if let Some(w) = guard.weaves.get_mut(&wid) {
+        w.dyn_ctl.control_aborts.extend(aborts);
+        if writable {
+            w.dyn_ctl.external_control_assoc = Some(ctl.clone());
+        }
+    }
+    Ok(ctl)
+}
+
+async fn handle_weaves_inputs(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid)
+        .ok_or_else(|| "weaves/inputs requires a weave_id or title string.".to_string())?;
+    let wid = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?
+    };
+    weave_list_inputs_for_id(node, &wid).await
+}
+
+async fn handle_weaves_add_input(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_item, input_item) = extract_pair_arg(
+        arg,
+        "weaves/add-input",
+        &["weave", "weave_id", "id", "target"],
+        &["input", "inputs", "stream", "streams"],
+    )?;
+    let wid_q = item_as_str(&wid_item)
+        .ok_or_else(|| "weaves/add-input requires a weave_id or title string.".to_string())?;
+    let wid = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?
+    };
+    weave_add_dynamic_inputs_for_id(node, &wid, input_item, true).await
+}
+
+async fn handle_weaves_remove_input(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_item, input_item) = extract_pair_arg(
+        arg,
+        "weaves/remove-input",
+        &["weave", "weave_id", "id", "target"],
+        &["input", "inputs", "stream", "streams"],
+    )?;
+    let wid_q = item_as_str(&wid_item)
+        .ok_or_else(|| "weaves/remove-input requires a weave_id or title string.".to_string())?;
+    let wid = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?
+    };
+    weave_remove_dynamic_inputs_for_id(node, &wid, input_item, true).await
+}
+
 async fn handle_weaves_batteries(
     node: Arc<SubverseNode>,
     _arg: Item,
@@ -1710,6 +2647,9 @@ async fn handle_weaves_enable_battery(
 }
 
 async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let arg_entries = extract_assoc_entries(&arg);
+    let acting_keys =
+        resolve_persona_keys_from_entries(&node, arg_entries.as_ref(), "weaves/jobs/start")?;
     let (a, b) = extract_pair_arg(arg, "weaves/jobs/start", &["name"], &["program", "task"])?;
     let (name, target) = match (a, b) {
         (Item::String(s), other) => ((*s).clone(), other),
@@ -1726,10 +2666,9 @@ async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, S
         Item::Task(t) => Item::Task(t),
         Item::Program(_) | Item::List(_) => {
             let dict = node.inner.lock().unwrap().env.dictionary.clone();
-            let active_keys = node.keys_snapshot();
-            let writer_root = active_keys
+            let writer_root = acting_keys
                 .provisioned
-                .then(|| active_keys.root_address.clone());
+                .then(|| acting_keys.root_address.clone());
             let mut launch_env = Environment {
                 stack: Default::default(),
                 program: Default::default(),

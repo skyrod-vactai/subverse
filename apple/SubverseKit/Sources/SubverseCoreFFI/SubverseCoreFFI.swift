@@ -511,6 +511,22 @@ fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
+    typealias FfiType = Float
+    typealias SwiftType = Float
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
+        return try lift(readFloat(&buf))
+    }
+
+    public static func write(_ value: Float, into buf: inout [UInt8]) {
+        writeFloat(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
     typealias FfiType = Double
     typealias SwiftType = Double
@@ -1181,6 +1197,13 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func cancelQrIntroduction() 
     
+    func checkIntroConflicts(partyAAddress: String, partyBAddress: String)  -> IntroConflictCheck
+    
+    /**
+     * Releases any dynamic QuadKey spatial substream subscriptions held by a closed `UiKind::Map` viewport.
+     */
+    func closeMapViewport(mapId: String) 
+    
     func commandHistory()  -> [HistoryEntry]
     
     func completeKcatsToken(weaveId: String, prefix: String, draftBeforeCursor: String)  -> [WordCompletion]
@@ -1249,6 +1272,8 @@ public protocol SubverseNodeProtocol : AnyObject {
      */
     func handlePimKind(handleId: String)  -> String?
     
+    func identityProfile(addressOrWeaveId: String)  -> IdentityProfileView
+    
     func ignoreIntroduction(inviteId: String)  -> EvalOutcome
     
     /**
@@ -1315,6 +1340,8 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func introduceContacts(partyAAddress: String, partyBAddress: String, note: String?)  -> EvalOutcome
     
+    func introduceContactsWithChoices(partyAAddress: String, partyBAddress: String, note: String?, choices: [IntroFieldChoice])  -> EvalOutcome
+    
     func knownDevices()  -> [VaultDeviceInfo]
     
     func linkPersonaInWeave(weaveId: String, targetRootAddress: String)  -> EvalOutcome
@@ -1322,6 +1349,13 @@ public protocol SubverseNodeProtocol : AnyObject {
     func linkedIdentities()  -> [LinkedIdentityView]
     
     func loadedSchemas()  -> [SchemaSummary]
+    
+    /**
+     * Resolves visible `256×256` Web Mercator PNG tiles (with immediate ancestor-tile UV upscale
+     * fallback) for an interactive `UiKind::Map` viewport and lazily follows/unfollows QuadKey
+     * spatial substreams along the visible root-to-leaf pyramid.
+     */
+    func mapViewportTiles(query: MapViewportQuery)  -> [MapRenderedTile]
     
     func notifyNetworkChanged(state: HostNetworkState) 
     
@@ -1423,6 +1457,8 @@ public protocol SubverseNodeProtocol : AnyObject {
     func setActiveForegroundWeave(weaveId: String?) 
     
     func setAppForeground(foreground: Bool) 
+    
+    func setLocalProfileOverlay(subjectAddress: String, patch: LocalProfileOverlayPatch)  -> EvalOutcome
     
     func setPersonaAnonymous(weaveId: String, anonymous: Bool) 
     
@@ -1666,6 +1702,25 @@ open func cancelQrIntroduction() {try! rustCall() {
 }
 }
     
+open func checkIntroConflicts(partyAAddress: String, partyBAddress: String) -> IntroConflictCheck {
+    return try!  FfiConverterTypeIntroConflictCheck.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_check_intro_conflicts(self.uniffiClonePointer(),
+        FfiConverterString.lower(partyAAddress),
+        FfiConverterString.lower(partyBAddress),$0
+    )
+})
+}
+    
+    /**
+     * Releases any dynamic QuadKey spatial substream subscriptions held by a closed `UiKind::Map` viewport.
+     */
+open func closeMapViewport(mapId: String) {try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_close_map_viewport(self.uniffiClonePointer(),
+        FfiConverterString.lower(mapId),$0
+    )
+}
+}
+    
 open func commandHistory() -> [HistoryEntry] {
     return try!  FfiConverterSequenceTypeHistoryEntry.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_command_history(self.uniffiClonePointer(),$0
@@ -1882,6 +1937,14 @@ open func handlePimKind(handleId: String) -> String? {
 })
 }
     
+open func identityProfile(addressOrWeaveId: String) -> IdentityProfileView {
+    return try!  FfiConverterTypeIdentityProfileView.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_identity_profile(self.uniffiClonePointer(),
+        FfiConverterString.lower(addressOrWeaveId),$0
+    )
+})
+}
+    
 open func ignoreIntroduction(inviteId: String) -> EvalOutcome {
     return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_ignore_introduction(self.uniffiClonePointer(),
@@ -2040,6 +2103,17 @@ open func introduceContacts(partyAAddress: String, partyBAddress: String, note: 
 })
 }
     
+open func introduceContactsWithChoices(partyAAddress: String, partyBAddress: String, note: String?, choices: [IntroFieldChoice]) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_introduce_contacts_with_choices(self.uniffiClonePointer(),
+        FfiConverterString.lower(partyAAddress),
+        FfiConverterString.lower(partyBAddress),
+        FfiConverterOptionString.lower(note),
+        FfiConverterSequenceTypeIntroFieldChoice.lower(choices),$0
+    )
+})
+}
+    
 open func knownDevices() -> [VaultDeviceInfo] {
     return try!  FfiConverterSequenceTypeVaultDeviceInfo.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_known_devices(self.uniffiClonePointer(),$0
@@ -2066,6 +2140,19 @@ open func linkedIdentities() -> [LinkedIdentityView] {
 open func loadedSchemas() -> [SchemaSummary] {
     return try!  FfiConverterSequenceTypeSchemaSummary.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_loaded_schemas(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Resolves visible `256×256` Web Mercator PNG tiles (with immediate ancestor-tile UV upscale
+     * fallback) for an interactive `UiKind::Map` viewport and lazily follows/unfollows QuadKey
+     * spatial substreams along the visible root-to-leaf pyramid.
+     */
+open func mapViewportTiles(query: MapViewportQuery) -> [MapRenderedTile] {
+    return try!  FfiConverterSequenceTypeMapRenderedTile.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_map_viewport_tiles(self.uniffiClonePointer(),
+        FfiConverterTypeMapViewportQuery.lower(query),$0
     )
 })
 }
@@ -2378,6 +2465,15 @@ open func setAppForeground(foreground: Bool) {try! rustCall() {
         FfiConverterBool.lower(foreground),$0
     )
 }
+}
+    
+open func setLocalProfileOverlay(subjectAddress: String, patch: LocalProfileOverlayPatch) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_set_local_profile_overlay(self.uniffiClonePointer(),
+        FfiConverterString.lower(subjectAddress),
+        FfiConverterTypeLocalProfileOverlayPatch.lower(patch),$0
+    )
+})
 }
     
 open func setPersonaAnonymous(weaveId: String, anonymous: Bool) {try! rustCall() {
@@ -3718,6 +3814,144 @@ public func FfiConverterTypeIdentityLinkEvidence_lower(_ value: IdentityLinkEvid
 }
 
 
+public struct IdentityProfileView {
+    public var address: String
+    public var publicDisplayName: String
+    public var publicBio: String
+    public var publicFields: [ProfileFieldItem]
+    public var overlayDisplayName: String
+    public var overlayBio: String
+    public var overlayFields: [ProfileFieldItem]
+    public var effectiveDisplayName: String
+    public var hasOverlay: Bool
+    public var isContact: Bool
+    public var isOwn: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, publicDisplayName: String, publicBio: String, publicFields: [ProfileFieldItem], overlayDisplayName: String, overlayBio: String, overlayFields: [ProfileFieldItem], effectiveDisplayName: String, hasOverlay: Bool, isContact: Bool, isOwn: Bool) {
+        self.address = address
+        self.publicDisplayName = publicDisplayName
+        self.publicBio = publicBio
+        self.publicFields = publicFields
+        self.overlayDisplayName = overlayDisplayName
+        self.overlayBio = overlayBio
+        self.overlayFields = overlayFields
+        self.effectiveDisplayName = effectiveDisplayName
+        self.hasOverlay = hasOverlay
+        self.isContact = isContact
+        self.isOwn = isOwn
+    }
+}
+
+
+
+extension IdentityProfileView: Equatable, Hashable {
+    public static func ==(lhs: IdentityProfileView, rhs: IdentityProfileView) -> Bool {
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.publicDisplayName != rhs.publicDisplayName {
+            return false
+        }
+        if lhs.publicBio != rhs.publicBio {
+            return false
+        }
+        if lhs.publicFields != rhs.publicFields {
+            return false
+        }
+        if lhs.overlayDisplayName != rhs.overlayDisplayName {
+            return false
+        }
+        if lhs.overlayBio != rhs.overlayBio {
+            return false
+        }
+        if lhs.overlayFields != rhs.overlayFields {
+            return false
+        }
+        if lhs.effectiveDisplayName != rhs.effectiveDisplayName {
+            return false
+        }
+        if lhs.hasOverlay != rhs.hasOverlay {
+            return false
+        }
+        if lhs.isContact != rhs.isContact {
+            return false
+        }
+        if lhs.isOwn != rhs.isOwn {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(address)
+        hasher.combine(publicDisplayName)
+        hasher.combine(publicBio)
+        hasher.combine(publicFields)
+        hasher.combine(overlayDisplayName)
+        hasher.combine(overlayBio)
+        hasher.combine(overlayFields)
+        hasher.combine(effectiveDisplayName)
+        hasher.combine(hasOverlay)
+        hasher.combine(isContact)
+        hasher.combine(isOwn)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityProfileView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityProfileView {
+        return
+            try IdentityProfileView(
+                address: FfiConverterString.read(from: &buf), 
+                publicDisplayName: FfiConverterString.read(from: &buf), 
+                publicBio: FfiConverterString.read(from: &buf), 
+                publicFields: FfiConverterSequenceTypeProfileFieldItem.read(from: &buf), 
+                overlayDisplayName: FfiConverterString.read(from: &buf), 
+                overlayBio: FfiConverterString.read(from: &buf), 
+                overlayFields: FfiConverterSequenceTypeProfileFieldItem.read(from: &buf), 
+                effectiveDisplayName: FfiConverterString.read(from: &buf), 
+                hasOverlay: FfiConverterBool.read(from: &buf), 
+                isContact: FfiConverterBool.read(from: &buf), 
+                isOwn: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityProfileView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterString.write(value.publicDisplayName, into: &buf)
+        FfiConverterString.write(value.publicBio, into: &buf)
+        FfiConverterSequenceTypeProfileFieldItem.write(value.publicFields, into: &buf)
+        FfiConverterString.write(value.overlayDisplayName, into: &buf)
+        FfiConverterString.write(value.overlayBio, into: &buf)
+        FfiConverterSequenceTypeProfileFieldItem.write(value.overlayFields, into: &buf)
+        FfiConverterString.write(value.effectiveDisplayName, into: &buf)
+        FfiConverterBool.write(value.hasOverlay, into: &buf)
+        FfiConverterBool.write(value.isContact, into: &buf)
+        FfiConverterBool.write(value.isOwn, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityProfileView_lift(_ buf: RustBuffer) throws -> IdentityProfileView {
+    return try FfiConverterTypeIdentityProfileView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityProfileView_lower(_ value: IdentityProfileView) -> RustBuffer {
+    return FfiConverterTypeIdentityProfileView.lower(value)
+}
+
+
 public struct IdentityResolutionView {
     public var signerAddress: String
     public var signerName: String
@@ -3837,6 +4071,252 @@ public func FfiConverterTypeIdentityResolutionView_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeIdentityResolutionView_lower(_ value: IdentityResolutionView) -> RustBuffer {
     return FfiConverterTypeIdentityResolutionView.lower(value)
+}
+
+
+public struct IntroConflictCheck {
+    public var partyAAddress: String
+    public var partyBAddress: String
+    public var conflicts: [IntroFieldConflict]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(partyAAddress: String, partyBAddress: String, conflicts: [IntroFieldConflict]) {
+        self.partyAAddress = partyAAddress
+        self.partyBAddress = partyBAddress
+        self.conflicts = conflicts
+    }
+}
+
+
+
+extension IntroConflictCheck: Equatable, Hashable {
+    public static func ==(lhs: IntroConflictCheck, rhs: IntroConflictCheck) -> Bool {
+        if lhs.partyAAddress != rhs.partyAAddress {
+            return false
+        }
+        if lhs.partyBAddress != rhs.partyBAddress {
+            return false
+        }
+        if lhs.conflicts != rhs.conflicts {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(partyAAddress)
+        hasher.combine(partyBAddress)
+        hasher.combine(conflicts)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIntroConflictCheck: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IntroConflictCheck {
+        return
+            try IntroConflictCheck(
+                partyAAddress: FfiConverterString.read(from: &buf), 
+                partyBAddress: FfiConverterString.read(from: &buf), 
+                conflicts: FfiConverterSequenceTypeIntroFieldConflict.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IntroConflictCheck, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.partyAAddress, into: &buf)
+        FfiConverterString.write(value.partyBAddress, into: &buf)
+        FfiConverterSequenceTypeIntroFieldConflict.write(value.conflicts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroConflictCheck_lift(_ buf: RustBuffer) throws -> IntroConflictCheck {
+    return try FfiConverterTypeIntroConflictCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroConflictCheck_lower(_ value: IntroConflictCheck) -> RustBuffer {
+    return FfiConverterTypeIntroConflictCheck.lower(value)
+}
+
+
+public struct IntroFieldChoice {
+    public var partyAddress: String
+    public var fieldKey: String
+    public var useOverlay: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(partyAddress: String, fieldKey: String, useOverlay: Bool) {
+        self.partyAddress = partyAddress
+        self.fieldKey = fieldKey
+        self.useOverlay = useOverlay
+    }
+}
+
+
+
+extension IntroFieldChoice: Equatable, Hashable {
+    public static func ==(lhs: IntroFieldChoice, rhs: IntroFieldChoice) -> Bool {
+        if lhs.partyAddress != rhs.partyAddress {
+            return false
+        }
+        if lhs.fieldKey != rhs.fieldKey {
+            return false
+        }
+        if lhs.useOverlay != rhs.useOverlay {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(partyAddress)
+        hasher.combine(fieldKey)
+        hasher.combine(useOverlay)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIntroFieldChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IntroFieldChoice {
+        return
+            try IntroFieldChoice(
+                partyAddress: FfiConverterString.read(from: &buf), 
+                fieldKey: FfiConverterString.read(from: &buf), 
+                useOverlay: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IntroFieldChoice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.partyAddress, into: &buf)
+        FfiConverterString.write(value.fieldKey, into: &buf)
+        FfiConverterBool.write(value.useOverlay, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroFieldChoice_lift(_ buf: RustBuffer) throws -> IntroFieldChoice {
+    return try FfiConverterTypeIntroFieldChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroFieldChoice_lower(_ value: IntroFieldChoice) -> RustBuffer {
+    return FfiConverterTypeIntroFieldChoice.lower(value)
+}
+
+
+public struct IntroFieldConflict {
+    public var partyAddress: String
+    public var partyLabel: String
+    public var fieldKey: String
+    public var fieldLabel: String
+    public var publicValue: String
+    public var overlayValue: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(partyAddress: String, partyLabel: String, fieldKey: String, fieldLabel: String, publicValue: String, overlayValue: String) {
+        self.partyAddress = partyAddress
+        self.partyLabel = partyLabel
+        self.fieldKey = fieldKey
+        self.fieldLabel = fieldLabel
+        self.publicValue = publicValue
+        self.overlayValue = overlayValue
+    }
+}
+
+
+
+extension IntroFieldConflict: Equatable, Hashable {
+    public static func ==(lhs: IntroFieldConflict, rhs: IntroFieldConflict) -> Bool {
+        if lhs.partyAddress != rhs.partyAddress {
+            return false
+        }
+        if lhs.partyLabel != rhs.partyLabel {
+            return false
+        }
+        if lhs.fieldKey != rhs.fieldKey {
+            return false
+        }
+        if lhs.fieldLabel != rhs.fieldLabel {
+            return false
+        }
+        if lhs.publicValue != rhs.publicValue {
+            return false
+        }
+        if lhs.overlayValue != rhs.overlayValue {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(partyAddress)
+        hasher.combine(partyLabel)
+        hasher.combine(fieldKey)
+        hasher.combine(fieldLabel)
+        hasher.combine(publicValue)
+        hasher.combine(overlayValue)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIntroFieldConflict: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IntroFieldConflict {
+        return
+            try IntroFieldConflict(
+                partyAddress: FfiConverterString.read(from: &buf), 
+                partyLabel: FfiConverterString.read(from: &buf), 
+                fieldKey: FfiConverterString.read(from: &buf), 
+                fieldLabel: FfiConverterString.read(from: &buf), 
+                publicValue: FfiConverterString.read(from: &buf), 
+                overlayValue: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IntroFieldConflict, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.partyAddress, into: &buf)
+        FfiConverterString.write(value.partyLabel, into: &buf)
+        FfiConverterString.write(value.fieldKey, into: &buf)
+        FfiConverterString.write(value.fieldLabel, into: &buf)
+        FfiConverterString.write(value.publicValue, into: &buf)
+        FfiConverterString.write(value.overlayValue, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroFieldConflict_lift(_ buf: RustBuffer) throws -> IntroFieldConflict {
+    return try FfiConverterTypeIntroFieldConflict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroFieldConflict_lower(_ value: IntroFieldConflict) -> RustBuffer {
+    return FfiConverterTypeIntroFieldConflict.lower(value)
 }
 
 
@@ -3993,6 +4473,332 @@ public func FfiConverterTypeLinkedIdentityView_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeLinkedIdentityView_lower(_ value: LinkedIdentityView) -> RustBuffer {
     return FfiConverterTypeLinkedIdentityView.lower(value)
+}
+
+
+public struct LocalProfileOverlayPatch {
+    public var displayName: String
+    public var bio: String
+    public var fields: [ProfileFieldItem]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(displayName: String, bio: String, fields: [ProfileFieldItem]) {
+        self.displayName = displayName
+        self.bio = bio
+        self.fields = fields
+    }
+}
+
+
+
+extension LocalProfileOverlayPatch: Equatable, Hashable {
+    public static func ==(lhs: LocalProfileOverlayPatch, rhs: LocalProfileOverlayPatch) -> Bool {
+        if lhs.displayName != rhs.displayName {
+            return false
+        }
+        if lhs.bio != rhs.bio {
+            return false
+        }
+        if lhs.fields != rhs.fields {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(displayName)
+        hasher.combine(bio)
+        hasher.combine(fields)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLocalProfileOverlayPatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LocalProfileOverlayPatch {
+        return
+            try LocalProfileOverlayPatch(
+                displayName: FfiConverterString.read(from: &buf), 
+                bio: FfiConverterString.read(from: &buf), 
+                fields: FfiConverterSequenceTypeProfileFieldItem.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LocalProfileOverlayPatch, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.displayName, into: &buf)
+        FfiConverterString.write(value.bio, into: &buf)
+        FfiConverterSequenceTypeProfileFieldItem.write(value.fields, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLocalProfileOverlayPatch_lift(_ buf: RustBuffer) throws -> LocalProfileOverlayPatch {
+    return try FfiConverterTypeLocalProfileOverlayPatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLocalProfileOverlayPatch_lower(_ value: LocalProfileOverlayPatch) -> RustBuffer {
+    return FfiConverterTypeLocalProfileOverlayPatch.lower(value)
+}
+
+
+public struct MapRenderedTile {
+    public var z: UInt8
+    public var x: UInt32
+    public var y: UInt32
+    public var sourceZ: UInt8
+    public var sourceX: UInt32
+    public var sourceY: UInt32
+    public var uvMinX: Float
+    public var uvMinY: Float
+    public var uvMaxX: Float
+    public var uvMaxY: Float
+    public var pngBytes: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(z: UInt8, x: UInt32, y: UInt32, sourceZ: UInt8, sourceX: UInt32, sourceY: UInt32, uvMinX: Float, uvMinY: Float, uvMaxX: Float, uvMaxY: Float, pngBytes: Data) {
+        self.z = z
+        self.x = x
+        self.y = y
+        self.sourceZ = sourceZ
+        self.sourceX = sourceX
+        self.sourceY = sourceY
+        self.uvMinX = uvMinX
+        self.uvMinY = uvMinY
+        self.uvMaxX = uvMaxX
+        self.uvMaxY = uvMaxY
+        self.pngBytes = pngBytes
+    }
+}
+
+
+
+extension MapRenderedTile: Equatable, Hashable {
+    public static func ==(lhs: MapRenderedTile, rhs: MapRenderedTile) -> Bool {
+        if lhs.z != rhs.z {
+            return false
+        }
+        if lhs.x != rhs.x {
+            return false
+        }
+        if lhs.y != rhs.y {
+            return false
+        }
+        if lhs.sourceZ != rhs.sourceZ {
+            return false
+        }
+        if lhs.sourceX != rhs.sourceX {
+            return false
+        }
+        if lhs.sourceY != rhs.sourceY {
+            return false
+        }
+        if lhs.uvMinX != rhs.uvMinX {
+            return false
+        }
+        if lhs.uvMinY != rhs.uvMinY {
+            return false
+        }
+        if lhs.uvMaxX != rhs.uvMaxX {
+            return false
+        }
+        if lhs.uvMaxY != rhs.uvMaxY {
+            return false
+        }
+        if lhs.pngBytes != rhs.pngBytes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(z)
+        hasher.combine(x)
+        hasher.combine(y)
+        hasher.combine(sourceZ)
+        hasher.combine(sourceX)
+        hasher.combine(sourceY)
+        hasher.combine(uvMinX)
+        hasher.combine(uvMinY)
+        hasher.combine(uvMaxX)
+        hasher.combine(uvMaxY)
+        hasher.combine(pngBytes)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMapRenderedTile: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MapRenderedTile {
+        return
+            try MapRenderedTile(
+                z: FfiConverterUInt8.read(from: &buf), 
+                x: FfiConverterUInt32.read(from: &buf), 
+                y: FfiConverterUInt32.read(from: &buf), 
+                sourceZ: FfiConverterUInt8.read(from: &buf), 
+                sourceX: FfiConverterUInt32.read(from: &buf), 
+                sourceY: FfiConverterUInt32.read(from: &buf), 
+                uvMinX: FfiConverterFloat.read(from: &buf), 
+                uvMinY: FfiConverterFloat.read(from: &buf), 
+                uvMaxX: FfiConverterFloat.read(from: &buf), 
+                uvMaxY: FfiConverterFloat.read(from: &buf), 
+                pngBytes: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MapRenderedTile, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.z, into: &buf)
+        FfiConverterUInt32.write(value.x, into: &buf)
+        FfiConverterUInt32.write(value.y, into: &buf)
+        FfiConverterUInt8.write(value.sourceZ, into: &buf)
+        FfiConverterUInt32.write(value.sourceX, into: &buf)
+        FfiConverterUInt32.write(value.sourceY, into: &buf)
+        FfiConverterFloat.write(value.uvMinX, into: &buf)
+        FfiConverterFloat.write(value.uvMinY, into: &buf)
+        FfiConverterFloat.write(value.uvMaxX, into: &buf)
+        FfiConverterFloat.write(value.uvMaxY, into: &buf)
+        FfiConverterData.write(value.pngBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMapRenderedTile_lift(_ buf: RustBuffer) throws -> MapRenderedTile {
+    return try FfiConverterTypeMapRenderedTile.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMapRenderedTile_lower(_ value: MapRenderedTile) -> RustBuffer {
+    return FfiConverterTypeMapRenderedTile.lower(value)
+}
+
+
+public struct MapViewportQuery {
+    public var mapId: String
+    public var centerLat: Double
+    public var centerLon: Double
+    public var zoom: Double
+    public var widthPx: UInt32
+    public var heightPx: UInt32
+    public var tilePublisher: String?
+    public var tileRootStreamId: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mapId: String, centerLat: Double, centerLon: Double, zoom: Double, widthPx: UInt32, heightPx: UInt32, tilePublisher: String?, tileRootStreamId: String?) {
+        self.mapId = mapId
+        self.centerLat = centerLat
+        self.centerLon = centerLon
+        self.zoom = zoom
+        self.widthPx = widthPx
+        self.heightPx = heightPx
+        self.tilePublisher = tilePublisher
+        self.tileRootStreamId = tileRootStreamId
+    }
+}
+
+
+
+extension MapViewportQuery: Equatable, Hashable {
+    public static func ==(lhs: MapViewportQuery, rhs: MapViewportQuery) -> Bool {
+        if lhs.mapId != rhs.mapId {
+            return false
+        }
+        if lhs.centerLat != rhs.centerLat {
+            return false
+        }
+        if lhs.centerLon != rhs.centerLon {
+            return false
+        }
+        if lhs.zoom != rhs.zoom {
+            return false
+        }
+        if lhs.widthPx != rhs.widthPx {
+            return false
+        }
+        if lhs.heightPx != rhs.heightPx {
+            return false
+        }
+        if lhs.tilePublisher != rhs.tilePublisher {
+            return false
+        }
+        if lhs.tileRootStreamId != rhs.tileRootStreamId {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(mapId)
+        hasher.combine(centerLat)
+        hasher.combine(centerLon)
+        hasher.combine(zoom)
+        hasher.combine(widthPx)
+        hasher.combine(heightPx)
+        hasher.combine(tilePublisher)
+        hasher.combine(tileRootStreamId)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMapViewportQuery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MapViewportQuery {
+        return
+            try MapViewportQuery(
+                mapId: FfiConverterString.read(from: &buf), 
+                centerLat: FfiConverterDouble.read(from: &buf), 
+                centerLon: FfiConverterDouble.read(from: &buf), 
+                zoom: FfiConverterDouble.read(from: &buf), 
+                widthPx: FfiConverterUInt32.read(from: &buf), 
+                heightPx: FfiConverterUInt32.read(from: &buf), 
+                tilePublisher: FfiConverterOptionString.read(from: &buf), 
+                tileRootStreamId: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MapViewportQuery, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.mapId, into: &buf)
+        FfiConverterDouble.write(value.centerLat, into: &buf)
+        FfiConverterDouble.write(value.centerLon, into: &buf)
+        FfiConverterDouble.write(value.zoom, into: &buf)
+        FfiConverterUInt32.write(value.widthPx, into: &buf)
+        FfiConverterUInt32.write(value.heightPx, into: &buf)
+        FfiConverterOptionString.write(value.tilePublisher, into: &buf)
+        FfiConverterOptionString.write(value.tileRootStreamId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMapViewportQuery_lift(_ buf: RustBuffer) throws -> MapViewportQuery {
+    return try FfiConverterTypeMapViewportQuery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMapViewportQuery_lower(_ value: MapViewportQuery) -> RustBuffer {
+    return FfiConverterTypeMapViewportQuery.lower(value)
 }
 
 
@@ -7650,6 +8456,292 @@ public func FfiConverterTypeUiKeyValueRow_lower(_ value: UiKeyValueRow) -> RustB
 }
 
 
+public struct UiMapMarker {
+    public var markerId: String
+    public var lat: Double
+    public var lon: Double
+    public var icon: String
+    public var colorHex: String?
+    public var headingDeg: Double?
+    public var title: String
+    public var subtitle: String
+    public var summaryMarkdown: String
+    public var docNode: UInt32?
+    public var citationTarget: String?
+    public var itemHandle: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(markerId: String, lat: Double, lon: Double, icon: String, colorHex: String?, headingDeg: Double?, title: String, subtitle: String, summaryMarkdown: String, docNode: UInt32?, citationTarget: String?, itemHandle: String?) {
+        self.markerId = markerId
+        self.lat = lat
+        self.lon = lon
+        self.icon = icon
+        self.colorHex = colorHex
+        self.headingDeg = headingDeg
+        self.title = title
+        self.subtitle = subtitle
+        self.summaryMarkdown = summaryMarkdown
+        self.docNode = docNode
+        self.citationTarget = citationTarget
+        self.itemHandle = itemHandle
+    }
+}
+
+
+
+extension UiMapMarker: Equatable, Hashable {
+    public static func ==(lhs: UiMapMarker, rhs: UiMapMarker) -> Bool {
+        if lhs.markerId != rhs.markerId {
+            return false
+        }
+        if lhs.lat != rhs.lat {
+            return false
+        }
+        if lhs.lon != rhs.lon {
+            return false
+        }
+        if lhs.icon != rhs.icon {
+            return false
+        }
+        if lhs.colorHex != rhs.colorHex {
+            return false
+        }
+        if lhs.headingDeg != rhs.headingDeg {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.subtitle != rhs.subtitle {
+            return false
+        }
+        if lhs.summaryMarkdown != rhs.summaryMarkdown {
+            return false
+        }
+        if lhs.docNode != rhs.docNode {
+            return false
+        }
+        if lhs.citationTarget != rhs.citationTarget {
+            return false
+        }
+        if lhs.itemHandle != rhs.itemHandle {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(markerId)
+        hasher.combine(lat)
+        hasher.combine(lon)
+        hasher.combine(icon)
+        hasher.combine(colorHex)
+        hasher.combine(headingDeg)
+        hasher.combine(title)
+        hasher.combine(subtitle)
+        hasher.combine(summaryMarkdown)
+        hasher.combine(docNode)
+        hasher.combine(citationTarget)
+        hasher.combine(itemHandle)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUiMapMarker: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UiMapMarker {
+        return
+            try UiMapMarker(
+                markerId: FfiConverterString.read(from: &buf), 
+                lat: FfiConverterDouble.read(from: &buf), 
+                lon: FfiConverterDouble.read(from: &buf), 
+                icon: FfiConverterString.read(from: &buf), 
+                colorHex: FfiConverterOptionString.read(from: &buf), 
+                headingDeg: FfiConverterOptionDouble.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                subtitle: FfiConverterString.read(from: &buf), 
+                summaryMarkdown: FfiConverterString.read(from: &buf), 
+                docNode: FfiConverterOptionUInt32.read(from: &buf), 
+                citationTarget: FfiConverterOptionString.read(from: &buf), 
+                itemHandle: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UiMapMarker, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.markerId, into: &buf)
+        FfiConverterDouble.write(value.lat, into: &buf)
+        FfiConverterDouble.write(value.lon, into: &buf)
+        FfiConverterString.write(value.icon, into: &buf)
+        FfiConverterOptionString.write(value.colorHex, into: &buf)
+        FfiConverterOptionDouble.write(value.headingDeg, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.subtitle, into: &buf)
+        FfiConverterString.write(value.summaryMarkdown, into: &buf)
+        FfiConverterOptionUInt32.write(value.docNode, into: &buf)
+        FfiConverterOptionString.write(value.citationTarget, into: &buf)
+        FfiConverterOptionString.write(value.itemHandle, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapMarker_lift(_ buf: RustBuffer) throws -> UiMapMarker {
+    return try FfiConverterTypeUiMapMarker.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapMarker_lower(_ value: UiMapMarker) -> RustBuffer {
+    return FfiConverterTypeUiMapMarker.lower(value)
+}
+
+
+public struct UiMapPoint {
+    public var lat: Double
+    public var lon: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(lat: Double, lon: Double) {
+        self.lat = lat
+        self.lon = lon
+    }
+}
+
+
+
+extension UiMapPoint: Equatable, Hashable {
+    public static func ==(lhs: UiMapPoint, rhs: UiMapPoint) -> Bool {
+        if lhs.lat != rhs.lat {
+            return false
+        }
+        if lhs.lon != rhs.lon {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(lat)
+        hasher.combine(lon)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUiMapPoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UiMapPoint {
+        return
+            try UiMapPoint(
+                lat: FfiConverterDouble.read(from: &buf), 
+                lon: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UiMapPoint, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.lat, into: &buf)
+        FfiConverterDouble.write(value.lon, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapPoint_lift(_ buf: RustBuffer) throws -> UiMapPoint {
+    return try FfiConverterTypeUiMapPoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapPoint_lower(_ value: UiMapPoint) -> RustBuffer {
+    return FfiConverterTypeUiMapPoint.lower(value)
+}
+
+
+public struct UiMapTrack {
+    public var trackId: String
+    public var colorHex: String?
+    public var points: [UiMapPoint]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(trackId: String, colorHex: String?, points: [UiMapPoint]) {
+        self.trackId = trackId
+        self.colorHex = colorHex
+        self.points = points
+    }
+}
+
+
+
+extension UiMapTrack: Equatable, Hashable {
+    public static func ==(lhs: UiMapTrack, rhs: UiMapTrack) -> Bool {
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.colorHex != rhs.colorHex {
+            return false
+        }
+        if lhs.points != rhs.points {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(trackId)
+        hasher.combine(colorHex)
+        hasher.combine(points)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUiMapTrack: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UiMapTrack {
+        return
+            try UiMapTrack(
+                trackId: FfiConverterString.read(from: &buf), 
+                colorHex: FfiConverterOptionString.read(from: &buf), 
+                points: FfiConverterSequenceTypeUiMapPoint.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UiMapTrack, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterOptionString.write(value.colorHex, into: &buf)
+        FfiConverterSequenceTypeUiMapPoint.write(value.points, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapTrack_lift(_ buf: RustBuffer) throws -> UiMapTrack {
+    return try FfiConverterTypeUiMapTrack.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiMapTrack_lower(_ value: UiMapTrack) -> RustBuffer {
+    return FfiConverterTypeUiMapTrack.lower(value)
+}
+
+
 public struct UiNode {
     public var id: UInt32
     public var kind: UiKind
@@ -10161,6 +11253,8 @@ public enum UiKind {
     )
     case progressBar(label: String, value: Double, detail: String, tone: String
     )
+    case map(mapId: String, title: String, initialCenterLat: Double, initialCenterLon: Double, initialZoom: Double, tilePublisher: String?, tileRootStreamId: String?, markers: [UiMapMarker], tracks: [UiMapTrack]
+    )
 }
 
 
@@ -10244,6 +11338,9 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
         )
         
         case 24: return .progressBar(label: try FfiConverterString.read(from: &buf), value: try FfiConverterDouble.read(from: &buf), detail: try FfiConverterString.read(from: &buf), tone: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 25: return .map(mapId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), initialCenterLat: try FfiConverterDouble.read(from: &buf), initialCenterLon: try FfiConverterDouble.read(from: &buf), initialZoom: try FfiConverterDouble.read(from: &buf), tilePublisher: try FfiConverterOptionString.read(from: &buf), tileRootStreamId: try FfiConverterOptionString.read(from: &buf), markers: try FfiConverterSequenceTypeUiMapMarker.read(from: &buf), tracks: try FfiConverterSequenceTypeUiMapTrack.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -10466,6 +11563,19 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             FfiConverterDouble.write(value, into: &buf)
             FfiConverterString.write(detail, into: &buf)
             FfiConverterString.write(tone, into: &buf)
+            
+        
+        case let .map(mapId,title,initialCenterLat,initialCenterLon,initialZoom,tilePublisher,tileRootStreamId,markers,tracks):
+            writeInt(&buf, Int32(25))
+            FfiConverterString.write(mapId, into: &buf)
+            FfiConverterString.write(title, into: &buf)
+            FfiConverterDouble.write(initialCenterLat, into: &buf)
+            FfiConverterDouble.write(initialCenterLon, into: &buf)
+            FfiConverterDouble.write(initialZoom, into: &buf)
+            FfiConverterOptionString.write(tilePublisher, into: &buf)
+            FfiConverterOptionString.write(tileRootStreamId, into: &buf)
+            FfiConverterSequenceTypeUiMapMarker.write(markers, into: &buf)
+            FfiConverterSequenceTypeUiMapTrack.write(tracks, into: &buf)
             
         }
     }
@@ -11194,6 +12304,56 @@ fileprivate struct FfiConverterSequenceTypeIdentityLinkEvidence: FfiConverterRus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeIntroFieldChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [IntroFieldChoice]
+
+    public static func write(_ value: [IntroFieldChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeIntroFieldChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [IntroFieldChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [IntroFieldChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeIntroFieldChoice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeIntroFieldConflict: FfiConverterRustBuffer {
+    typealias SwiftType = [IntroFieldConflict]
+
+    public static func write(_ value: [IntroFieldConflict], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeIntroFieldConflict.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [IntroFieldConflict] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [IntroFieldConflict]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeIntroFieldConflict.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLinkedIdentityView: FfiConverterRustBuffer {
     typealias SwiftType = [LinkedIdentityView]
 
@@ -11211,6 +12371,31 @@ fileprivate struct FfiConverterSequenceTypeLinkedIdentityView: FfiConverterRustB
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeLinkedIdentityView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMapRenderedTile: FfiConverterRustBuffer {
+    typealias SwiftType = [MapRenderedTile]
+
+    public static func write(_ value: [MapRenderedTile], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMapRenderedTile.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MapRenderedTile] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MapRenderedTile]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMapRenderedTile.read(from: &buf))
         }
         return seq
     }
@@ -11944,6 +13129,81 @@ fileprivate struct FfiConverterSequenceTypeUiKeyValueRow: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeUiMapMarker: FfiConverterRustBuffer {
+    typealias SwiftType = [UiMapMarker]
+
+    public static func write(_ value: [UiMapMarker], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeUiMapMarker.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UiMapMarker] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UiMapMarker]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeUiMapMarker.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeUiMapPoint: FfiConverterRustBuffer {
+    typealias SwiftType = [UiMapPoint]
+
+    public static func write(_ value: [UiMapPoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeUiMapPoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UiMapPoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UiMapPoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeUiMapPoint.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeUiMapTrack: FfiConverterRustBuffer {
+    typealias SwiftType = [UiMapTrack]
+
+    public static func write(_ value: [UiMapTrack], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeUiMapTrack.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UiMapTrack] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UiMapTrack]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeUiMapTrack.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeUiNode: FfiConverterRustBuffer {
     typealias SwiftType = [UiNode]
 
@@ -12251,6 +13511,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction() != 44476) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_check_intro_conflicts() != 34810) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_close_map_viewport() != 46538) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12320,6 +13586,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind() != 60727) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_identity_profile() != 39825) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_ignore_introduction() != 42870) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12359,6 +13628,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_introduce_contacts() != 20841) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_introduce_contacts_with_choices() != 61606) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_known_devices() != 9082) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12369,6 +13641,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_loaded_schemas() != 7986) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_map_viewport_tiles() != 29398) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_notify_network_changed() != 11048) {
@@ -12471,6 +13746,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_set_app_foreground() != 53384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_set_local_profile_overlay() != 45103) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous() != 22762) {

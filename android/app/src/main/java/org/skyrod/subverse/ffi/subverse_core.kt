@@ -1070,6 +1070,10 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1146,6 +1150,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_check_intro_conflicts(`ptr`: Pointer,`partyAAddress`: RustBuffer.ByValue,`partyBAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_close_map_viewport(`ptr`: Pointer,`mapId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_command_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_complete_kcats_token(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`prefix`: RustBuffer.ByValue,`draftBeforeCursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1229,6 +1235,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_linked_identities(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_loaded_schemas(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_map_viewport_tiles(`ptr`: Pointer,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_notify_network_changed(`ptr`: Pointer,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1522,6 +1530,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_check_intro_conflicts(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_close_map_viewport(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_command_history(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_complete_kcats_token(
@@ -1605,6 +1615,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_linked_identities(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_loaded_schemas(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_map_viewport_tiles(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_notify_network_changed(
     ): Short
@@ -1828,6 +1840,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_check_intro_conflicts() != 34810.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_close_map_viewport() != 46538.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1952,6 +1967,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_loaded_schemas() != 7986.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_map_viewport_tiles() != 29398.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_notify_network_changed() != 11048.toShort()) {
@@ -2372,6 +2390,29 @@ public object FfiConverterLong: FfiConverter<Long, Long> {
 
     override fun write(value: Long, buf: ByteBuffer) {
         buf.putLong(value)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterFloat: FfiConverter<Float, Float> {
+    override fun lift(value: Float): Float {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Float {
+        return buf.getFloat()
+    }
+
+    override fun lower(value: Float): Float {
+        return value
+    }
+
+    override fun allocationSize(value: Float) = 4UL
+
+    override fun write(value: Float, buf: ByteBuffer) {
+        buf.putFloat(value)
     }
 }
 
@@ -3283,6 +3324,11 @@ public interface SubverseNodeInterface {
     
     fun `checkIntroConflicts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String): IntroConflictCheck
     
+    /**
+     * Releases any dynamic QuadKey spatial substream subscriptions held by a closed `UiKind::Map` viewport.
+     */
+    fun `closeMapViewport`(`mapId`: kotlin.String)
+    
     fun `commandHistory`(): List<HistoryEntry>
     
     fun `completeKcatsToken`(`weaveId`: kotlin.String, `prefix`: kotlin.String, `draftBeforeCursor`: kotlin.String): List<WordCompletion>
@@ -3428,6 +3474,13 @@ public interface SubverseNodeInterface {
     fun `linkedIdentities`(): List<LinkedIdentityView>
     
     fun `loadedSchemas`(): List<SchemaSummary>
+    
+    /**
+     * Resolves visible `256×256` Web Mercator PNG tiles (with immediate ancestor-tile UV upscale
+     * fallback) for an interactive `UiKind::Map` viewport and lazily follows/unfollows QuadKey
+     * spatial substreams along the visible root-to-leaf pyramid.
+     */
+    fun `mapViewportTiles`(`query`: MapViewportQuery): List<MapRenderedTile>
     
     fun `notifyNetworkChanged`(`state`: HostNetworkState)
     
@@ -3814,6 +3867,20 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     )
     }
+    
+
+    
+    /**
+     * Releases any dynamic QuadKey spatial substream subscriptions held by a closed `UiKind::Map` viewport.
+     */override fun `closeMapViewport`(`mapId`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_close_map_viewport(
+        it, FfiConverterString.lower(`mapId`),_status)
+}
+    }
+    
     
 
     override fun `commandHistory`(): List<HistoryEntry> {
@@ -4375,6 +4442,23 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_loaded_schemas(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Resolves visible `256×256` Web Mercator PNG tiles (with immediate ancestor-tile UV upscale
+     * fallback) for an interactive `UiKind::Map` viewport and lazily follows/unfollows QuadKey
+     * spatial substreams along the visible root-to-leaf pyramid.
+     */override fun `mapViewportTiles`(`query`: MapViewportQuery): List<MapRenderedTile> {
+            return FfiConverterSequenceTypeMapRenderedTile.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_map_viewport_tiles(
+        it, FfiConverterTypeMapViewportQuery.lower(`query`),_status)
 }
     }
     )
@@ -6146,6 +6230,130 @@ public object FfiConverterTypeLocalProfileOverlayPatch: FfiConverterRustBuffer<L
             FfiConverterString.write(value.`displayName`, buf)
             FfiConverterString.write(value.`bio`, buf)
             FfiConverterSequenceTypeProfileFieldItem.write(value.`fields`, buf)
+    }
+}
+
+
+
+data class MapRenderedTile (
+    var `z`: kotlin.UByte, 
+    var `x`: kotlin.UInt, 
+    var `y`: kotlin.UInt, 
+    var `sourceZ`: kotlin.UByte, 
+    var `sourceX`: kotlin.UInt, 
+    var `sourceY`: kotlin.UInt, 
+    var `uvMinX`: kotlin.Float, 
+    var `uvMinY`: kotlin.Float, 
+    var `uvMaxX`: kotlin.Float, 
+    var `uvMaxY`: kotlin.Float, 
+    var `pngBytes`: kotlin.ByteArray
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMapRenderedTile: FfiConverterRustBuffer<MapRenderedTile> {
+    override fun read(buf: ByteBuffer): MapRenderedTile {
+        return MapRenderedTile(
+            FfiConverterUByte.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MapRenderedTile) = (
+            FfiConverterUByte.allocationSize(value.`z`) +
+            FfiConverterUInt.allocationSize(value.`x`) +
+            FfiConverterUInt.allocationSize(value.`y`) +
+            FfiConverterUByte.allocationSize(value.`sourceZ`) +
+            FfiConverterUInt.allocationSize(value.`sourceX`) +
+            FfiConverterUInt.allocationSize(value.`sourceY`) +
+            FfiConverterFloat.allocationSize(value.`uvMinX`) +
+            FfiConverterFloat.allocationSize(value.`uvMinY`) +
+            FfiConverterFloat.allocationSize(value.`uvMaxX`) +
+            FfiConverterFloat.allocationSize(value.`uvMaxY`) +
+            FfiConverterByteArray.allocationSize(value.`pngBytes`)
+    )
+
+    override fun write(value: MapRenderedTile, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`z`, buf)
+            FfiConverterUInt.write(value.`x`, buf)
+            FfiConverterUInt.write(value.`y`, buf)
+            FfiConverterUByte.write(value.`sourceZ`, buf)
+            FfiConverterUInt.write(value.`sourceX`, buf)
+            FfiConverterUInt.write(value.`sourceY`, buf)
+            FfiConverterFloat.write(value.`uvMinX`, buf)
+            FfiConverterFloat.write(value.`uvMinY`, buf)
+            FfiConverterFloat.write(value.`uvMaxX`, buf)
+            FfiConverterFloat.write(value.`uvMaxY`, buf)
+            FfiConverterByteArray.write(value.`pngBytes`, buf)
+    }
+}
+
+
+
+data class MapViewportQuery (
+    var `mapId`: kotlin.String, 
+    var `centerLat`: kotlin.Double, 
+    var `centerLon`: kotlin.Double, 
+    var `zoom`: kotlin.Double, 
+    var `widthPx`: kotlin.UInt, 
+    var `heightPx`: kotlin.UInt, 
+    var `tilePublisher`: kotlin.String?, 
+    var `tileRootStreamId`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMapViewportQuery: FfiConverterRustBuffer<MapViewportQuery> {
+    override fun read(buf: ByteBuffer): MapViewportQuery {
+        return MapViewportQuery(
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MapViewportQuery) = (
+            FfiConverterString.allocationSize(value.`mapId`) +
+            FfiConverterDouble.allocationSize(value.`centerLat`) +
+            FfiConverterDouble.allocationSize(value.`centerLon`) +
+            FfiConverterDouble.allocationSize(value.`zoom`) +
+            FfiConverterUInt.allocationSize(value.`widthPx`) +
+            FfiConverterUInt.allocationSize(value.`heightPx`) +
+            FfiConverterOptionalString.allocationSize(value.`tilePublisher`) +
+            FfiConverterOptionalString.allocationSize(value.`tileRootStreamId`)
+    )
+
+    override fun write(value: MapViewportQuery, buf: ByteBuffer) {
+            FfiConverterString.write(value.`mapId`, buf)
+            FfiConverterDouble.write(value.`centerLat`, buf)
+            FfiConverterDouble.write(value.`centerLon`, buf)
+            FfiConverterDouble.write(value.`zoom`, buf)
+            FfiConverterUInt.write(value.`widthPx`, buf)
+            FfiConverterUInt.write(value.`heightPx`, buf)
+            FfiConverterOptionalString.write(value.`tilePublisher`, buf)
+            FfiConverterOptionalString.write(value.`tileRootStreamId`, buf)
     }
 }
 
@@ -7934,6 +8142,146 @@ public object FfiConverterTypeUiKeyValueRow: FfiConverterRustBuffer<UiKeyValueRo
             FfiConverterString.write(value.`key`, buf)
             FfiConverterUInt.write(value.`valueNode`, buf)
             FfiConverterOptionalString.write(value.`previewHint`, buf)
+    }
+}
+
+
+
+data class UiMapMarker (
+    var `markerId`: kotlin.String, 
+    var `lat`: kotlin.Double, 
+    var `lon`: kotlin.Double, 
+    var `icon`: kotlin.String, 
+    var `colorHex`: kotlin.String?, 
+    var `headingDeg`: kotlin.Double?, 
+    var `title`: kotlin.String, 
+    var `subtitle`: kotlin.String, 
+    var `summaryMarkdown`: kotlin.String, 
+    var `docNode`: kotlin.UInt?, 
+    var `citationTarget`: kotlin.String?, 
+    var `itemHandle`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUiMapMarker: FfiConverterRustBuffer<UiMapMarker> {
+    override fun read(buf: ByteBuffer): UiMapMarker {
+        return UiMapMarker(
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UiMapMarker) = (
+            FfiConverterString.allocationSize(value.`markerId`) +
+            FfiConverterDouble.allocationSize(value.`lat`) +
+            FfiConverterDouble.allocationSize(value.`lon`) +
+            FfiConverterString.allocationSize(value.`icon`) +
+            FfiConverterOptionalString.allocationSize(value.`colorHex`) +
+            FfiConverterOptionalDouble.allocationSize(value.`headingDeg`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`subtitle`) +
+            FfiConverterString.allocationSize(value.`summaryMarkdown`) +
+            FfiConverterOptionalUInt.allocationSize(value.`docNode`) +
+            FfiConverterOptionalString.allocationSize(value.`citationTarget`) +
+            FfiConverterOptionalString.allocationSize(value.`itemHandle`)
+    )
+
+    override fun write(value: UiMapMarker, buf: ByteBuffer) {
+            FfiConverterString.write(value.`markerId`, buf)
+            FfiConverterDouble.write(value.`lat`, buf)
+            FfiConverterDouble.write(value.`lon`, buf)
+            FfiConverterString.write(value.`icon`, buf)
+            FfiConverterOptionalString.write(value.`colorHex`, buf)
+            FfiConverterOptionalDouble.write(value.`headingDeg`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`subtitle`, buf)
+            FfiConverterString.write(value.`summaryMarkdown`, buf)
+            FfiConverterOptionalUInt.write(value.`docNode`, buf)
+            FfiConverterOptionalString.write(value.`citationTarget`, buf)
+            FfiConverterOptionalString.write(value.`itemHandle`, buf)
+    }
+}
+
+
+
+data class UiMapPoint (
+    var `lat`: kotlin.Double, 
+    var `lon`: kotlin.Double
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUiMapPoint: FfiConverterRustBuffer<UiMapPoint> {
+    override fun read(buf: ByteBuffer): UiMapPoint {
+        return UiMapPoint(
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UiMapPoint) = (
+            FfiConverterDouble.allocationSize(value.`lat`) +
+            FfiConverterDouble.allocationSize(value.`lon`)
+    )
+
+    override fun write(value: UiMapPoint, buf: ByteBuffer) {
+            FfiConverterDouble.write(value.`lat`, buf)
+            FfiConverterDouble.write(value.`lon`, buf)
+    }
+}
+
+
+
+data class UiMapTrack (
+    var `trackId`: kotlin.String, 
+    var `colorHex`: kotlin.String?, 
+    var `points`: List<UiMapPoint>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUiMapTrack: FfiConverterRustBuffer<UiMapTrack> {
+    override fun read(buf: ByteBuffer): UiMapTrack {
+        return UiMapTrack(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeUiMapPoint.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UiMapTrack) = (
+            FfiConverterString.allocationSize(value.`trackId`) +
+            FfiConverterOptionalString.allocationSize(value.`colorHex`) +
+            FfiConverterSequenceTypeUiMapPoint.allocationSize(value.`points`)
+    )
+
+    override fun write(value: UiMapTrack, buf: ByteBuffer) {
+            FfiConverterString.write(value.`trackId`, buf)
+            FfiConverterOptionalString.write(value.`colorHex`, buf)
+            FfiConverterSequenceTypeUiMapPoint.write(value.`points`, buf)
     }
 }
 
@@ -10008,6 +10356,19 @@ sealed class UiKind {
         companion object
     }
     
+    data class Map(
+        val `mapId`: kotlin.String, 
+        val `title`: kotlin.String, 
+        val `initialCenterLat`: kotlin.Double, 
+        val `initialCenterLon`: kotlin.Double, 
+        val `initialZoom`: kotlin.Double, 
+        val `tilePublisher`: kotlin.String?, 
+        val `tileRootStreamId`: kotlin.String?, 
+        val `markers`: List<UiMapMarker>, 
+        val `tracks`: List<UiMapTrack>) : UiKind() {
+        companion object
+    }
+    
 
     
     companion object
@@ -10184,6 +10545,17 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterDouble.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
+                )
+            25 -> UiKind.Map(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterDouble.read(buf),
+                FfiConverterDouble.read(buf),
+                FfiConverterDouble.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterSequenceTypeUiMapMarker.read(buf),
+                FfiConverterSequenceTypeUiMapTrack.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -10452,6 +10824,21 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterString.allocationSize(value.`tone`)
             )
         }
+        is UiKind.Map -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`mapId`)
+                + FfiConverterString.allocationSize(value.`title`)
+                + FfiConverterDouble.allocationSize(value.`initialCenterLat`)
+                + FfiConverterDouble.allocationSize(value.`initialCenterLon`)
+                + FfiConverterDouble.allocationSize(value.`initialZoom`)
+                + FfiConverterOptionalString.allocationSize(value.`tilePublisher`)
+                + FfiConverterOptionalString.allocationSize(value.`tileRootStreamId`)
+                + FfiConverterSequenceTypeUiMapMarker.allocationSize(value.`markers`)
+                + FfiConverterSequenceTypeUiMapTrack.allocationSize(value.`tracks`)
+            )
+        }
     }
 
     override fun write(value: UiKind, buf: ByteBuffer) {
@@ -10668,6 +11055,19 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterDouble.write(value.`value`, buf)
                 FfiConverterString.write(value.`detail`, buf)
                 FfiConverterString.write(value.`tone`, buf)
+                Unit
+            }
+            is UiKind.Map -> {
+                buf.putInt(25)
+                FfiConverterString.write(value.`mapId`, buf)
+                FfiConverterString.write(value.`title`, buf)
+                FfiConverterDouble.write(value.`initialCenterLat`, buf)
+                FfiConverterDouble.write(value.`initialCenterLon`, buf)
+                FfiConverterDouble.write(value.`initialZoom`, buf)
+                FfiConverterOptionalString.write(value.`tilePublisher`, buf)
+                FfiConverterOptionalString.write(value.`tileRootStreamId`, buf)
+                FfiConverterSequenceTypeUiMapMarker.write(value.`markers`, buf)
+                FfiConverterSequenceTypeUiMapTrack.write(value.`tracks`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -11572,6 +11972,34 @@ public object FfiConverterSequenceTypeLinkedIdentityView: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeMapRenderedTile: FfiConverterRustBuffer<List<MapRenderedTile>> {
+    override fun read(buf: ByteBuffer): List<MapRenderedTile> {
+        val len = buf.getInt()
+        return List<MapRenderedTile>(len) {
+            FfiConverterTypeMapRenderedTile.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MapRenderedTile>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMapRenderedTile.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MapRenderedTile>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMapRenderedTile.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeMdAnchor: FfiConverterRustBuffer<List<MdAnchor>> {
     override fun read(buf: ByteBuffer): List<MdAnchor> {
         val len = buf.getInt()
@@ -12374,6 +12802,90 @@ public object FfiConverterSequenceTypeUiKeyValueRow: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeUiKeyValueRow.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeUiMapMarker: FfiConverterRustBuffer<List<UiMapMarker>> {
+    override fun read(buf: ByteBuffer): List<UiMapMarker> {
+        val len = buf.getInt()
+        return List<UiMapMarker>(len) {
+            FfiConverterTypeUiMapMarker.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<UiMapMarker>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeUiMapMarker.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<UiMapMarker>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeUiMapMarker.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeUiMapPoint: FfiConverterRustBuffer<List<UiMapPoint>> {
+    override fun read(buf: ByteBuffer): List<UiMapPoint> {
+        val len = buf.getInt()
+        return List<UiMapPoint>(len) {
+            FfiConverterTypeUiMapPoint.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<UiMapPoint>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeUiMapPoint.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<UiMapPoint>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeUiMapPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeUiMapTrack: FfiConverterRustBuffer<List<UiMapTrack>> {
+    override fun read(buf: ByteBuffer): List<UiMapTrack> {
+        val len = buf.getInt()
+        return List<UiMapTrack>(len) {
+            FfiConverterTypeUiMapTrack.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<UiMapTrack>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeUiMapTrack.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<UiMapTrack>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeUiMapTrack.write(it, buf)
         }
     }
 }

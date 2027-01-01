@@ -82,6 +82,7 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "node",
     "parcel",
     "peer-connect",
+    "peer-demand",
     "peer-peers",
     "peer-relay",
     "peer-start",
@@ -142,6 +143,7 @@ pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
     "peer-start",
     "peer-stop",
     "peer-connect",
+    "peer-demand",
     "peer-relay",
     // Direct GraphStore, stream & blob writes
     "cypher-write",

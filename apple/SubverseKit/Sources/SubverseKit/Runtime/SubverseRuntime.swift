@@ -81,6 +81,7 @@ public final class SubverseRuntime {
     public private(set) var activeContactProvenance: ContactProvenance?
     public private(set) var lastEvalOutput: String?
     public private(set) var weaveSubmitSeq: UInt64 = 0
+    public private(set) var mapTileRevision: UInt64 = 0
     public private(set) var lastWeaveSubmitAt: Date = .distantPast
 
     public func markWeaveUserSubmit(weaveId: String?) {
@@ -1561,6 +1562,7 @@ public final class SubverseRuntime {
                         }
                     }
                 case .weaveUpdated(let weaveId):
+                    self.mapTileRevision &+= 1
                     self.scheduleCoalescedWeaveRefresh(changedWeaveId: weaveId)
                 case .networkChanged(let state):
                     self.networkState = state

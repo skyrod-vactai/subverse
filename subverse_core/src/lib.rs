@@ -2,6 +2,7 @@ pub mod audio;
 pub mod ical;
 pub mod intro;
 pub mod mapper;
+pub mod maps;
 pub mod markdown_doc;
 pub mod seed;
 pub mod ui_model;
@@ -124,15 +125,24 @@ fn register_node_in_registry(node: &Arc<SubverseNode>) {
         .insert(key, Arc::downgrade(node));
 }
 
-fn lookup_current_node() -> Result<Arc<SubverseNode>, String> {
-    let Some(db_path) = kcats_db::current_scoped_db_path() else {
-        return Err("No scoped database path active on current task".to_string());
-    };
-    let key = canonical_db_key(&db_path);
+fn lookup_node_by_db_path(db_path: &Path) -> Result<Arc<SubverseNode>, String> {
+    let key = canonical_db_key(db_path);
     let reg = NODE_REGISTRY.read().unwrap();
     reg.get(&key)
         .and_then(Weak::upgrade)
         .ok_or_else(|| format!("No active SubverseNode registered for db {}", db_path.display()))
+}
+
+fn lookup_current_node() -> Result<Arc<SubverseNode>, String> {
+    let Some(db_path) = kcats_db::current_scoped_db_path() else {
+        return Err("No scoped database path active on current task".to_string());
+    };
+    lookup_node_by_db_path(&db_path)
+}
+
+pub(crate) fn weave_tag_namespace(wid: &str) -> Namespace {
+    let digest = Sha256::digest(format!("subverse-weave-ns-v1:{wid}").as_bytes());
+    kcats::types::container::dictionary::bytes_to_ns(digest.to_vec())
 }
 
 const NOTIFY_MODULE_SRC: &str = include_str!("notify.kcats");
@@ -567,6 +577,34 @@ pub(crate) struct LoggedWeaveSnippet {
     pub(crate) code: String,
 }
 
+#[derive(Default)]
+pub(crate) struct WeaveDynamicState {
+    pub(crate) tag_ns: Option<Namespace>,
+    pub(crate) effective_grant_owner: Option<String>,
+    pub(crate) dynamic_inputs: HashMap<String, (StreamReadCap, AbortHandle)>,
+    pub(crate) dynamic_events_tx: Option<flume::Sender<Item>>,
+    pub(crate) internal_control_assoc: Option<Item>,
+    pub(crate) external_control_assoc: Option<Item>,
+    pub(crate) control_aborts: Vec<AbortHandle>,
+}
+
+impl WeaveDynamicState {
+    pub(crate) fn abort_all_tasks(&mut self) -> Vec<String> {
+        let mut released = Vec::with_capacity(self.dynamic_inputs.len());
+        for (sid, (_cap, ah)) in self.dynamic_inputs.drain() {
+            ah.abort();
+            released.push(sid);
+        }
+        for ah in self.control_aborts.drain(..) {
+            ah.abort();
+        }
+        self.dynamic_events_tx = None;
+        self.internal_control_assoc = None;
+        self.external_control_assoc = None;
+        released
+    }
+}
+
 struct WeaveInstance {
     summary: WeaveSummary,
     kind: WeaveKind,
@@ -606,6 +644,7 @@ struct WeaveInstance {
     scope_modes: HashMap<String, CollectionMode>,
     snippet_bases: HashMap<String, (i64, Item)>,
     snippet_logs: HashMap<String, Vec<LoggedWeaveSnippet>>,
+    dyn_ctl: WeaveDynamicState,
 }
 
 fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {
@@ -811,6 +850,7 @@ struct SessionInner {
     node_cap_assoc: Option<Item>,
     weave_node_cap_assoc: Option<Item>,
     node_actor_aborts: Vec<AbortHandle>,
+    dynamic_stream_refs: HashMap<String, usize>,
 }
 
 fn local_identity_list(guard: &SessionInner) -> Vec<String> {
@@ -864,6 +904,7 @@ pub struct SubverseNode {
     host: Arc<dyn PlatformHost>,
     state_hub: Arc<PlatformStateHub>,
     pub(crate) os_pim_hub: Arc<OsPimHub>,
+    pub(crate) map_tiles: maps::MapTileManager,
     keys: std::sync::RwLock<NodeKeys>,
     app_foreground: std::sync::atomic::AtomicBool,
     last_multicast_lock: std::sync::atomic::AtomicBool,
