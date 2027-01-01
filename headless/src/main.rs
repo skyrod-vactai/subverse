@@ -639,8 +639,8 @@ fn main() {
         // When --name is provided on a multi-persona node without --persona, anchor back to
         // primary Persona 0 so restarts never overwrite a secondary service persona's profile.
         if let Some(p0) = node.personas().into_iter().find(|p| p.index == 0) {
-            if node.active_persona().address != p0.address {
-                let _ = node.switch_active_persona(p0.address);
+            if node.active_persona().root_address != p0.root_address {
+                let _ = node.switch_active_persona(p0.root_address);
             }
         }
     }
