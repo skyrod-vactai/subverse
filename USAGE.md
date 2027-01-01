@@ -1104,7 +1104,7 @@ Subverse never renders raw or truncated cryptographic root IDs as human-readable
 
 ### 1. Plotting Places, Custom Marker Icons & Tracks (`map-card` / `[type Map]`)
 
-Render an interactive pannable/zoomable OpenStreetMap view on **Android** (inline card + **`⛶ Expand`** fullscreen modal), **Desktop** (drag-pan, cursor-anchored wheel zoom, double-click zoom), and **Apple** (`Canvas` + `DragGesture`/`MagnifyGesture` + fullscreen sheet) from any `Location`, `FlightStatus`/`FlightState`, `Person`, `CalendarEvent`, `Document`, or list of items:
+Render an interactive pannable/zoomable OpenStreetMap view on **Android** (inline card + **`⛶ Expand`** fullscreen modal), **Desktop** (drag-pan, cursor-anchored wheel zoom, double-click zoom, + **`⛶ Expand`** fullscreen modal), and **Apple** (`Canvas` + `DragGesture`/`MagnifyGesture` + fullscreen sheet) from any `Location`, `FlightStatus`/`FlightState`, `Person`, `CalendarEvent`, `Document`, or list of items:
 
 ```kcats
 [[[type Location]

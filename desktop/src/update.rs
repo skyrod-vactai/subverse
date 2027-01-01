@@ -1887,22 +1887,62 @@ impl SubverseDesktop {
                         width_px,
                         height_px,
                     } => {
+                        let m_cnt = self
+                            .find_map_defaults_in_ui(&map_id)
+                            .map(|(_, _, _, cnt)| cnt)
+                            .unwrap_or(1);
                         let entry = self.map_states.entry(map_id).or_insert_with(|| {
                             crate::map_widget::DesktopMapViewState {
                                 center_lat,
                                 center_lon,
                                 zoom,
+                                user_moved_camera: true,
                                 selected_marker_id: None,
                                 width_px,
                                 height_px,
-                                last_marker_count: 1,
+                                last_marker_count: m_cnt,
                             }
                         });
                         entry.center_lat = center_lat;
                         entry.center_lon = center_lon;
                         entry.zoom = zoom;
+                        entry.user_moved_camera = true;
                         entry.width_px = width_px;
                         entry.height_px = height_px;
+                        entry.last_marker_count = m_cnt;
+                        crate::map_widget::arm_map_convergence();
+                    }
+                    crate::map_widget::MapUiAction::FitBounds {
+                        map_id,
+                        center_lat,
+                        center_lon,
+                        zoom,
+                        width_px,
+                        height_px,
+                    } => {
+                        let m_cnt = self
+                            .find_map_defaults_in_ui(&map_id)
+                            .map(|(_, _, _, cnt)| cnt)
+                            .unwrap_or(1);
+                        let entry = self.map_states.entry(map_id).or_insert_with(|| {
+                            crate::map_widget::DesktopMapViewState {
+                                center_lat,
+                                center_lon,
+                                zoom,
+                                user_moved_camera: false,
+                                selected_marker_id: None,
+                                width_px,
+                                height_px,
+                                last_marker_count: m_cnt,
+                            }
+                        });
+                        entry.center_lat = center_lat;
+                        entry.center_lon = center_lon;
+                        entry.zoom = zoom;
+                        entry.user_moved_camera = false;
+                        entry.width_px = width_px;
+                        entry.height_px = height_px;
+                        entry.last_marker_count = m_cnt;
                         crate::map_widget::arm_map_convergence();
                     }
                     crate::map_widget::MapUiAction::SelectMarker { map_id, marker_id } => {
@@ -1918,12 +1958,19 @@ impl SubverseDesktop {
                                     center_lat: c_lat,
                                     center_lon: c_lon,
                                     zoom: c_z,
+                                    user_moved_camera: false,
                                     selected_marker_id: marker_id,
-                                    width_px: 640,
+                                    width_px: 720,
                                     height_px: 320,
                                     last_marker_count: m_cnt,
                                 },
                             );
+                        }
+                    }
+                    crate::map_widget::MapUiAction::ToggleExpand { map_id } => {
+                        self.expanded_map_id = map_id;
+                        if self.expanded_map_id.is_some() {
+                            crate::map_widget::arm_map_convergence();
                         }
                     }
                     crate::map_widget::MapUiAction::CopyCoordinates(coords) => {
@@ -1954,6 +2001,8 @@ impl SubverseDesktop {
                     self.relations_modal = None;
                 } else if self.doc_reader.is_some() {
                     self.doc_reader = None;
+                } else if self.expanded_map_id.is_some() {
+                    self.expanded_map_id = None;
                 } else {
                     self.onboarding.qr_modal_open = false;
                     self.onboarding.online_accept = None;
@@ -3829,28 +3878,15 @@ impl SubverseDesktop {
             .into()
     }
 
-    pub(crate) fn find_map_defaults_in_ui(
-        &self,
+    pub(crate) fn find_map_node_in_ui<'a>(
+        &'a self,
         target_map_id: &str,
-    ) -> Option<(f64, f64, f64, usize)> {
-        let search_tree = |t: &UiTree| -> Option<(f64, f64, f64, usize)> {
+    ) -> Option<(&'a UiTree, &'a subverse_core::UiNode)> {
+        let search_tree = |t: &'a UiTree| -> Option<(&'a UiTree, &'a subverse_core::UiNode)> {
             for n in &t.nodes {
-                if let UiKind::Map {
-                    ref map_id,
-                    initial_center_lat,
-                    initial_center_lon,
-                    initial_zoom,
-                    ref markers,
-                    ..
-                } = n.kind
-                {
+                if let UiKind::Map { ref map_id, .. } = n.kind {
                     if map_id == target_map_id {
-                        return Some((
-                            initial_center_lat,
-                            initial_center_lon,
-                            initial_zoom,
-                            markers.len(),
-                        ));
+                        return Some((t, n));
                     }
                 }
             }
@@ -3861,6 +3897,23 @@ impl SubverseDesktop {
                 return Some(hit);
             }
         }
+        if let Some(ref scope) = self.weave_scope {
+            if let Some(ref hdr) = scope.focused_header {
+                if let Some(hit) = search_tree(&hdr.content) {
+                    return Some(hit);
+                }
+            }
+            if let Some(ref col) = scope.collection_tree {
+                if let Some(hit) = search_tree(col) {
+                    return Some(hit);
+                }
+            }
+            for wi in &scope.items {
+                if let Some(hit) = search_tree(&wi.content) {
+                    return Some(hit);
+                }
+            }
+        }
         for wi in &self.weave_items {
             if let Some(hit) = search_tree(&wi.content) {
                 return Some(hit);
@@ -3869,12 +3922,50 @@ impl SubverseDesktop {
         None
     }
 
+    pub(crate) fn find_map_defaults_in_ui(
+        &self,
+        target_map_id: &str,
+    ) -> Option<(f64, f64, f64, usize)> {
+        let (_, n) = self.find_map_node_in_ui(target_map_id)?;
+        if let UiKind::Map {
+            initial_center_lat,
+            initial_center_lon,
+            initial_zoom,
+            ref markers,
+            ..
+        } = n.kind
+        {
+            Some((
+                initial_center_lat,
+                initial_center_lon,
+                initial_zoom,
+                markers.len(),
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn has_visible_map(&self) -> bool {
         let tree_has_map = |t: &UiTree| {
             t.nodes.iter().any(|n| matches!(n.kind, UiKind::Map { .. }))
         };
+        if self.expanded_map_id.is_some() {
+            return true;
+        }
         if self.inspected_tree.as_ref().is_some_and(tree_has_map) {
             return true;
+        }
+        if let Some(ref scope) = self.weave_scope {
+            if scope
+                .focused_header
+                .as_ref()
+                .is_some_and(|h| tree_has_map(&h.content))
+                || scope.collection_tree.as_ref().is_some_and(tree_has_map)
+                || scope.items.iter().any(|wi| tree_has_map(&wi.content))
+            {
+                return true;
+            }
         }
         self.weave_items.iter().any(|wi| tree_has_map(&wi.content))
     }

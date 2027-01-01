@@ -3588,7 +3588,7 @@
                     other => panic!("expected UiKind::Map, got {other:?}"),
                 };
 
-                // Render initial map card, select marker (Place Card overlay), zoom, and open DocumentReader
+                // Render initial map card, select marker (Place Card overlay), zoom, fit, expand fullscreen, and open DocumentReader
                 let _ = app.view();
                 let _ = app.update(Message::UiTreeAction(UiAction::Map(
                     crate::map_widget::MapUiAction::SelectMarker {
@@ -3596,10 +3596,14 @@
                         marker_id: Some("shrine_meiji".to_string()),
                     },
                 )));
+                assert!(
+                    !app.map_states[&map_id].user_moved_camera,
+                    "selecting a marker must not freeze live camera auto-follow"
+                );
                 let _ = app.view();
                 let _ = app.update(Message::UiTreeAction(UiAction::Map(
                     crate::map_widget::MapUiAction::SetCamera {
-                        map_id,
+                        map_id: map_id.clone(),
                         center_lat: 35.6764,
                         center_lon: 139.6993,
                         zoom: 14.0,
@@ -3607,6 +3611,34 @@
                         height_px: 320,
                     },
                 )));
+                assert!(
+                    app.map_states[&map_id].user_moved_camera,
+                    "manual SetCamera must mark user_moved_camera = true"
+                );
+                let _ = app.view();
+
+                let _ = app.update(Message::UiTreeAction(UiAction::Map(
+                    crate::map_widget::MapUiAction::FitBounds {
+                        map_id: map_id.clone(),
+                        center_lat: 35.61,
+                        center_lon: 139.74,
+                        zoom: 11.0,
+                        width_px: 640,
+                        height_px: 320,
+                    },
+                )));
+                assert!(
+                    !app.map_states[&map_id].user_moved_camera,
+                    "FitBounds must re-enable live camera auto-follow"
+                );
+
+                // Expand fullscreen map modal, open DocumentReader on top, then dismiss via Esc ladder
+                let _ = app.update(Message::UiTreeAction(UiAction::Map(
+                    crate::map_widget::MapUiAction::ToggleExpand {
+                        map_id: Some(map_id.clone()),
+                    },
+                )));
+                assert_eq!(app.expanded_map_id.as_deref(), Some(map_id.as_str()));
                 let _ = app.view();
 
                 let _ = app.update(Message::UiTreeAction(UiAction::OpenDocumentReader {
@@ -3614,6 +3646,18 @@
                     doc_id,
                 }));
                 assert!(app.doc_reader.is_some(), "clicking marker Details must open DocumentReader");
+                let _ = app.view();
+
+                let _ = app.update(Message::CloseLightbox);
+                assert!(
+                    app.doc_reader.is_none() && app.expanded_map_id.is_some(),
+                    "first Esc must dismiss DocumentReader while keeping expanded map open"
+                );
+                let _ = app.update(Message::CloseLightbox);
+                assert!(
+                    app.expanded_map_id.is_none(),
+                    "second Esc must dismiss expanded map modal"
+                );
                 let _ = app.view();
             });
 

@@ -214,7 +214,7 @@ pub enum UiAction {
 pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
     let root_idx = tree.root as usize;
     if let Some(root_node) = tree.nodes.get(root_idx) {
-        render_ui_node(tree, root_node, ctx, false, true)
+        render_ui_node_ext(tree, root_node, ctx, false, true, false)
     } else {
         text("Empty value").size(13).into()
     }
@@ -226,6 +226,17 @@ fn render_ui_node<'a>(
     ctx: &UiRenderCtx<'a>,
     in_grid: bool,
     show_actions: bool,
+) -> Element<'a, UiAction> {
+    render_ui_node_ext(tree, node, ctx, in_grid, show_actions, !show_actions)
+}
+
+fn render_ui_node_ext<'a>(
+    tree: &'a UiTree,
+    node: &'a UiNode,
+    ctx: &UiRenderCtx<'a>,
+    in_grid: bool,
+    show_actions: bool,
+    is_embedded: bool,
 ) -> Element<'a, UiAction> {
     let dark = ctx.dark;
     let p = Palette::for_theme(dark);
@@ -308,6 +319,7 @@ fn render_ui_node<'a>(
             tracks,
             ctx,
             show_actions,
+            is_embedded,
         ),
 
         UiKind::ProgressBar {
@@ -1141,7 +1153,7 @@ fn render_ui_node<'a>(
         } => {
             let inner_node_opt = tree.nodes.get(*content_node as usize);
             let inner = inner_node_opt
-                .map(|n| render_ui_node(tree, n, ctx, false, false))
+                .map(|n| render_ui_node_ext(tree, n, ctx, false, false, false))
                 .unwrap_or_else(|| text("").into());
 
             let parent_ref = node
@@ -1734,7 +1746,7 @@ fn render_ui_node<'a>(
                 }
             }
 
-            let mut card_col = column![].spacing(8);
+            let mut card_col = column![].spacing(8).width(Length::Fill);
             if show_actions {
                 if let Some(ref parent) = node.responds_to {
                     card_col = card_col.push(responds_to_chip(parent, dark));
@@ -1749,7 +1761,7 @@ fn render_ui_node<'a>(
             }
 
             if !fields.is_empty() {
-                let mut field_rows = column![].spacing(6);
+                let mut field_rows = column![].spacing(6).width(Length::Fill);
                 let mut scalar_chips = Vec::new();
                 for f in fields {
                     if let Some(val_node) = tree.nodes.get(f.value_node as usize) {
@@ -2833,7 +2845,7 @@ impl canvas::Program<UiAction> for WaveformCanvas {
     }
 }
 
-fn responds_to_chip<'a>(parent: &'a UiItemRef, dark: bool) -> Element<'a, UiAction> {
+pub(crate) fn responds_to_chip<'a>(parent: &'a UiItemRef, dark: bool) -> Element<'a, UiAction> {
     let p = Palette::for_theme(dark);
     let label = if !parent.author_name.trim().is_empty() && !parent.title.trim().is_empty() {
         format!("↩ Responds to {}: {}", parent.author_name, parent.title)
@@ -2856,7 +2868,7 @@ fn responds_to_chip<'a>(parent: &'a UiItemRef, dark: bool) -> Element<'a, UiActi
     .into()
 }
 
-fn scope_rollup_banner<'a>(rollup: &'a ScopeRollup, dark: bool) -> Element<'a, UiAction> {
+pub(crate) fn scope_rollup_banner<'a>(rollup: &'a ScopeRollup, dark: bool) -> Element<'a, UiAction> {
     let p = Palette::for_theme(dark);
     let count_lbl = match rollup.child_count {
         0 => "Empty scope".to_string(),
@@ -3018,7 +3030,7 @@ pub(crate) fn inline_respond_box<'a>(
     )
 }
 
-fn relations_footer_row<'a>(
+pub(crate) fn relations_footer_row<'a>(
     item_handle: Option<&String>,
     item_id: Option<&String>,
     response_count: u32,
@@ -3103,6 +3115,13 @@ fn relations_footer_row<'a>(
 fn node_summary_hint(tree: &UiTree, node: &UiNode) -> String {
     let raw = match &node.kind {
         UiKind::Document { title, .. } => title.clone(),
+        UiKind::Map { title, .. } => {
+            if title.trim().is_empty() {
+                "Map".to_string()
+            } else {
+                title.clone()
+            }
+        }
         UiKind::Audio { title, .. } => title.clone(),
         UiKind::Image { alt, .. } => alt.clone(),
         UiKind::FileAttachment { filename, .. } => filename.clone(),

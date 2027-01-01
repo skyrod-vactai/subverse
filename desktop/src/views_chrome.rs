@@ -181,6 +181,20 @@ impl SubverseDesktop {
         } else if let Some(ref comp) = self.doc_composer {
             root_stack =
                 root_stack.push(modal_backdrop_layer(self.view_doc_composer_modal(comp), 28));
+        } else if let Some((exp_tree, exp_node)) = self
+            .expanded_map_id
+            .as_deref()
+            .and_then(|mid| self.find_map_node_in_ui(mid))
+        {
+            let map_ctx = self.ui_render_ctx(false, DocScope::WeaveFeed);
+            if let Some(modal_el) =
+                crate::map_widget::render_expanded_map_modal(exp_tree, exp_node, &map_ctx)
+            {
+                root_stack = root_stack.push(modal_backdrop_layer(
+                    modal_el.map(Message::UiTreeAction),
+                    24,
+                ));
+            }
         } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
