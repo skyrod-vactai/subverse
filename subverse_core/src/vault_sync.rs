@@ -2013,10 +2013,8 @@ pub(crate) fn evaluate_incoming_intro_invite(
         return IntroGateOutcome::DropSilently;
     }
 
-    let introducer_weave_id = format!(
-        "peer:{}",
-        &introducer_address[..16.min(introducer_address.len())]
-    );
+    let short_intro: String = introducer_address.chars().take(16).collect();
+    let introducer_weave_id = format!("peer:{short_intro}");
     let view = PendingIntroView {
         invite_id,
         introducer_address,

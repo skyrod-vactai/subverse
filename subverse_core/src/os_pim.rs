@@ -271,7 +271,7 @@ pub(crate) fn spawn_view_sink_pipe(
     {
         let shared = kcats_db::open_shared_store(&db_path)
             .map_err(|e| format!("failed opening DB for view '{view_id}': {e:?}"))?;
-        let store = shared.lock().unwrap();
+        let store = kcats_db::lock_shared_store(&shared);
         store
             .ensure_view_stream(&view_id, None, &[0u8; 32])
             .map_err(|e| format!("failed ensuring view '{view_id}': {e}"))?;

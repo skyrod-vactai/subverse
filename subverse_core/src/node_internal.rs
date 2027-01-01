@@ -2982,7 +2982,7 @@ impl SubverseNode {
         let prev_ident: Option<Item> = kcats_db::open_shared_store(&self.db_path)
             .ok()
             .and_then(|arc| {
-                let store = arc.lock().unwrap();
+                let store = kcats_db::lock_shared_store(&arc);
                 let snap = store.load_view_entity_tree(&view_sid, &target_id).ok()?;
                 kcats::types::container::pipe::materialize::hydrate_typed_item(&target_id, &snap)
                     .ok()
@@ -3632,7 +3632,7 @@ impl SubverseNode {
             let prev_ident: Option<Item> = kcats_db::open_shared_store(&self.db_path)
                 .ok()
                 .and_then(|arc| {
-                    let store = arc.lock().unwrap();
+                    let store = kcats_db::lock_shared_store(&arc);
                     let snap = store.load_view_entity_tree(&view_sid, &target_id).ok()?;
                     kcats::types::container::pipe::materialize::hydrate_typed_item(&target_id, &snap)
                         .ok()

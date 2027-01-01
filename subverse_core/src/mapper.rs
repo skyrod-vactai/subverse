@@ -479,8 +479,9 @@ pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> O
     let mut blob_candidates: Vec<String> = Vec::new();
     if let Some(sha) = entries.get("sha256").and_then(item_as_str) {
         let trimmed = sha.trim();
-        if trimmed.len() >= 12 {
-            blob_candidates.push(format!("blob_{}", &trimmed[..12]));
+        let short_sha: String = trimmed.chars().take(12).collect();
+        if short_sha.len() == 12 {
+            blob_candidates.push(format!("blob_{short_sha}"));
         }
     }
     if let Some(id_str) = entries.get("id").and_then(item_as_str) {
@@ -2891,10 +2892,8 @@ impl<'a> ArenaBuilder<'a> {
                             status.as_str(),
                             "accepted" | "auto_accepted" | "already_contact"
                         )) {
-                    Some(format!(
-                        "peer:{}",
-                        &subject_address[..16.min(subject_address.len())]
-                    ))
+                    let short_subj: String = subject_address.chars().take(16).collect();
+                    Some(format!("peer:{short_subj}"))
                 } else {
                     None
                 };

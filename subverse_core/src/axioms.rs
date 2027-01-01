@@ -77,7 +77,7 @@ pub(crate) fn persona_badge_for_root(guard: &SessionInner, root: &str) -> Person
         display_name: if root.is_empty() {
             "Unprovisioned".to_string()
         } else {
-            root[..8.min(root.len())].to_string()
+            root.chars().take(8).collect()
         },
         avatar_glyph: "🙂".to_string(),
         is_anonymous: false,
@@ -322,7 +322,7 @@ pub(crate) fn resolve_intro_party_locked(
         let contacts_refs: Vec<&str> = contacts_sids.iter().map(String::as_str).collect();
         let shared = kcats_db::open_shared_store(db_path)
             .map_err(|e| format!("failed opening store: {e:?}"))?;
-        let store = shared.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let store = kcats_db::lock_shared_store(&shared);
 
         let mut matched: Vec<(String, String)> = Vec::new();
         let mut seen_addrs: HashSet<String> = HashSet::new();
@@ -471,9 +471,7 @@ pub(crate) fn resolve_blob_ref_item_for_open(db_path: &Path, target: &Item) -> R
 
     let shared = kcats_db::open_shared_store(db_path)
         .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
-    let guard = shared
-        .lock()
-        .map_err(|_| "GraphStore lock poisoned".to_string())?;
+    let guard = kcats_db::lock_shared_store(&shared);
 
     if let Ok(root) = decode_digest_32(&target_id) {
         if let Ok(Some(bref)) = guard.blob_ref(&root) {

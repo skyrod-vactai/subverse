@@ -950,9 +950,7 @@ pub(crate) fn serialize_stream_capability_from_store(
 ) -> Result<Item, String> {
     let shared = kcats_db::open_shared_store(db_path)
         .map_err(|e| format!("open store for stream capability failed: {e:?}"))?;
-    let store = shared
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
+    let store = kcats_db::lock_shared_store(&shared);
     if let Some(p) = persona_root.filter(|s| !s.is_empty()) {
         if !store.persona_has_stream(p, stream_id).unwrap_or(false) {
             return Err(format!(

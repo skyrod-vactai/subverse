@@ -992,7 +992,7 @@ impl SubverseNode {
         let blob_ref = match kcats_db::open_shared_store(&self.db_path) {
             Ok(shared) => {
                 let put_res = {
-                    let store = shared.lock().unwrap();
+                    let store = kcats_db::lock_shared_store(&shared);
                     store.put_blob_bytes(
                         &file_bytes,
                         graph_store::BlobPutOpts {
@@ -1172,7 +1172,7 @@ impl SubverseNode {
         }
 
         let blob_dir = match kcats_db::open_shared_store(&self.db_path) {
-            Ok(shared) => shared.lock().unwrap().blob_dir().to_path_buf(),
+            Ok(shared) => kcats_db::lock_shared_store(&shared).blob_dir().to_path_buf(),
             Err(e) => {
                 return ExportedFileResult {
                     ok: false,
@@ -1999,7 +1999,7 @@ impl SubverseNode {
                     let name = author_names
                         .get(&author_id)
                         .cloned()
-                        .unwrap_or_else(|| author_id[..author_id.len().min(12)].to_string());
+                        .unwrap_or_else(|| author_id.chars().take(12).collect());
                     push_opt("dm", author_id, format!("DM Author · {name}"));
                 }
             }

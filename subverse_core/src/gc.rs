@@ -300,9 +300,7 @@ pub(crate) async fn run_node_gc_async(
     let db_path = node.db_path.clone();
     let (report, space_after) = tokio::task::spawn_blocking(move || -> Result<(GcReport, StorageSpaceStats), String> {
         let shared = kcats_db::open_shared_store(&db_path).map_err(|e| format!("{e:?}"))?;
-        let mut store = shared
-            .lock()
-            .map_err(|_| "failed to lock shared GraphStore".to_string())?;
+        let mut store = kcats_db::lock_shared_store(&shared);
         let blob_dir = store.blob_dir().to_path_buf();
         let space_before = measure_node_storage_space(&db_path, Some(&blob_dir));
         let eff_threshold =

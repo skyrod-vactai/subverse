@@ -463,7 +463,7 @@ fn rrule_display_and_cadence(uid_hash: &str, raw_rrule: &str) -> Option<(String,
     let suffix = if let Some(c) = rr.count {
         format!(" (x{c})")
     } else if let Some(ref u) = rr.until {
-        let date_part = &u[..10.min(u.len())];
+        let date_part: String = u.chars().take(10).collect();
         format!(" (until {date_part})")
     } else {
         String::new()
@@ -1258,7 +1258,8 @@ pub fn native_calendar_to_graph(
                 let suffix = if let Some(c) = rr.count {
                     format!(" (x{c})")
                 } else if let Some(ref u) = rr.until {
-                    format!(" (until {})", &u[..10.min(u.len())])
+                    let date_part: String = u.chars().take(10).collect();
+                    format!(" (until {date_part})")
                 } else {
                     String::new()
                 };

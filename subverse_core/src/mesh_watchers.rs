@@ -342,7 +342,7 @@ pub(crate) fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex:
                             let hydrated = kcats_db::open_shared_store(&node_live.db_path)
                                 .ok()
                                 .and_then(|arc| {
-                                    let store = arc.lock().unwrap();
+                                    let store = kcats_db::lock_shared_store(&arc);
                                     let snap =
                                         store.load_view_entity_tree(&view_sid, &target_id).ok()?;
                                     kcats::types::container::pipe::materialize::hydrate_typed_item(
@@ -1697,7 +1697,7 @@ pub(crate) async fn materialize_snippet_event_async(
 
     // Hydrate current entity tree under short lock (never hold mutex across async eval)
     let current = {
-        let store = store_arc.lock().unwrap();
+        let store = kcats_db::lock_shared_store(&store_arc);
         store
             .ensure_view_stream(&view_sid, Some(source_stream_id), fallback_pk)
             .map_err(|err| format!("ensure_view_stream({view_sid}) failed: {err:?}"))?;
@@ -1738,7 +1738,7 @@ pub(crate) async fn materialize_snippet_event_async(
     };
 
     let stats = {
-        let mut store = store_arc.lock().unwrap();
+        let mut store = kcats_db::lock_shared_store(&store_arc);
         let st = store
             .apply_view_entity_diff(&view_sid, &target_id, &nodes, &edges, ts)
             .map_err(|err| format!("apply_view_entity_diff({view_sid}, {target_id}) failed: {err:?}"))?;
@@ -1836,7 +1836,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                         {
                             profile_changed = true;
                             if let Ok(store_arc) = kcats_db::open_shared_store(&node_live.db_path) {
-                                let store = store_arc.lock().unwrap();
+                                let store = kcats_db::lock_shared_store(&store_arc);
                                 if let Ok(snap) = store.load_view_entity_tree(&view_sid, &target_id) {
                                     for n in &snap.nodes {
                                         if n.node_type == "SubverseIdentity" {

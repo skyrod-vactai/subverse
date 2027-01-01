@@ -594,7 +594,7 @@ pub(crate) async fn refresh_backup_manifest_async(
     let (new_items, total_targets, total_bytes) = {
         let shared = kcats_db::open_shared_store(&node.db_path)
             .map_err(|e| format!("open store failed: {e:?}"))?;
-        let store = shared.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let store = kcats_db::lock_shared_store(&shared);
         let schema_hl = load_schema_half_lives(&store);
 
         let mut all_streams = candidate_streams;
@@ -707,7 +707,8 @@ pub(crate) async fn create_backup_offer_async(
     };
     let manifest_stream_cap = manifest_cap.to_read_cap().to_item();
     let now_ms = now_unix_ms();
-    let offer_id = format!("backup_offer_{}_{}", &anchor_root[..8.min(anchor_root.len())], now_ms);
+    let short_anchor: String = anchor_root.chars().take(8).collect();
+    let offer_id = format!("backup_offer_{short_anchor}_{now_ms}");
 
     let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("BackupOffer")),
@@ -1270,7 +1271,7 @@ pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item,
     let (manifest_cap, _, _) = refresh_backup_manifest_async(&node).await?;
     let shared = kcats_db::open_shared_store(&node.db_path)
         .map_err(|e| format!("open store failed: {e:?}"))?;
-    let store = shared.lock().map_err(|_| "store lock poisoned".to_string())?;
+    let store = kcats_db::lock_shared_store(&shared);
 
     // 1. Local manifest targets + current local tree_size / bytes
     let mut local_targets: HashMap<String, (u64, u64, String)> = HashMap::new();
