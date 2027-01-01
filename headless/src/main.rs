@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
 
+    /// Persona root address or label to activate on boot before applying --name or startup scripts
+    #[arg(long, value_name = "ADDRESS_OR_LABEL")]
+    persona: Option<String>,
+
     /// libp2p listen multiaddr (repeatable)
     #[arg(long, value_name = "MULTIADDR")]
     listen: Vec<String>,
@@ -617,6 +621,29 @@ fn main() {
         },
         host,
     );
+
+    if let Some(ref target_persona) = cli.persona {
+        let trimmed = target_persona.trim();
+        if !trimmed.is_empty() {
+            let res = node.switch_active_persona(trimmed.to_string());
+            if !res.ok {
+                eprintln!(
+                    "Failed activating --persona '{}': {}",
+                    trimmed,
+                    res.error_message.unwrap_or_else(|| "unknown error".to_string())
+                );
+                std::process::exit(1);
+            }
+        }
+    } else if explicit_cli_name.is_some() {
+        // When --name is provided on a multi-persona node without --persona, anchor back to
+        // primary Persona 0 so restarts never overwrite a secondary service persona's profile.
+        if let Some(p0) = node.personas().into_iter().find(|p| p.index == 0) {
+            if node.active_persona().address != p0.address {
+                let _ = node.switch_active_persona(p0.address);
+            }
+        }
+    }
 
     if let Some(target_name) = explicit_cli_name {
         if !node.active_persona().is_anonymous && node.public_identity().display_name != target_name

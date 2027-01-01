@@ -648,17 +648,25 @@
                  association]]]]
   [ensure-flight-persona
    [[spec [[[item opts]] [association]]]
-    [doc "Idempotently creates or activates the dedicated Flight Status persona on this node and returns its Persona association."]
-    [definition [[[persona-name persona_name name] [or or "Flight Status" or] 🤹 •🗑️] [🗑️ 🗑️ "Flight Status"] 🩹 ▶️
-                 👥 node [personas list] 🔍 🔳 ask liberator collect •🗑️
-                 🔀 [[label display_name] [or "" or] 🤹 •🗑️ 1️⃣ =] 🎒 🧲 ▶️
+    [doc "Idempotently creates or activates the dedicated Flight Status persona on this node (by optional [persona-address] or [persona-name]) and returns its Persona association."]
+    [definition [👥 [[persona-address persona_address] [or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
                  [📏 positive?] 🛡️
-                 [🗑️ first •🗑️ [address] 🔍 node [personas act-as] 🔍 🔀 ask 📤 •🗑️]
-                 [🗑️
+                 [🗑️ 🔀 [[persona-name persona_name name] [or or "Flight Status" or] 🤹 •🗑️] [🗑️ 🗑️ "Flight Status"] 🩹 ▶️
+                  🔀 node [personas act-as] 🔍 🔀 ask 📤 •🗑️ 🗑️
                   [[name 1️⃣]
-                   [icon "✈️"]
                    [bio "Live flight status, gate/ETA alerts, and ADS-B map location tracks."]] 🎒 association
-                  node [personas new] 🔍 🔀 ask 📤 •🗑️]
+                  node [personas profile] 🔍 🔀 ask 📤 •🗑️]
+                 [🗑️ [[persona-name persona_name name] [or or "Flight Status" or] 🤹 •🗑️] [🗑️ 🗑️ "Flight Status"] 🩹 ▶️
+                  👥 node [personas list] 🔍 🔳 ask liberator collect •🗑️
+                  🔀 [[label display_name] [or "" or] 🤹 •🗑️ 1️⃣ =] 🎒 🧲 ▶️
+                  [📏 positive?] 🛡️
+                  [🗑️ first •🗑️ [address] 🔍 node [personas act-as] 🔍 🔀 ask 📤 •🗑️]
+                  [🗑️
+                   [[name 1️⃣]
+                    [icon "✈️"]
+                    [bio "Live flight status, gate/ETA alerts, and ADS-B map location tracks."]] 🎒 association
+                   node [personas new] 🔍 🔀 ask 📤 •🗑️]
+                  ⚖️ ▶️]
                  ⚖️ ▶️]]]]
   [flights-weave
    [[spec [[[item opts]] [association]]]
