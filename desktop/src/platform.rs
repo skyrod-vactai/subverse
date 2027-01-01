@@ -31,6 +31,9 @@ pub struct DesktopPlatformHost {
     node_weak: Mutex<Option<Weak<SubverseNode>>>,
     /// `0` = defer to keystore, `1` = granted for session, `2` = denied for session.
     session_location_perm: AtomicU8,
+    /// Test-only mode: `0` = fast-fail (`false`), `1` = prompt & fail provider, `2` = prompt & emit synthetic fix.
+    #[cfg(test)]
+    test_location_mode: AtomicU8,
     location_stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     monitor_started: AtomicBool,
 }
@@ -56,9 +59,17 @@ impl DesktopPlatformHost {
             location_prompt_tx,
             node_weak: Mutex::new(None),
             session_location_perm: AtomicU8::new(0),
+            #[cfg(test)]
+            test_location_mode: AtomicU8::new(0),
             location_stop_tx: Mutex::new(None),
             monitor_started: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_location_mode(&self, mode: u8) {
+        self.test_location_mode.store(mode, Ordering::Release);
+        self.session_location_perm.store(0, Ordering::Release);
     }
 
     pub fn start_monitoring(&self, node: Arc<SubverseNode>) {
@@ -650,16 +661,34 @@ impl DesktopPlatformHost {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut status = self.desktop_location_permission_status();
+            #[cfg(test)]
+            let test_mode = self.test_location_mode.load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let test_mode = 0u8;
+
+            let mut status = if cfg!(test) && test_mode > 0 {
+                match self.session_location_perm.load(Ordering::Acquire) {
+                    1 => OsPermissionStatus::Granted,
+                    2 => OsPermissionStatus::Denied,
+                    _ => OsPermissionStatus::NotDetermined,
+                }
+            } else {
+                self.desktop_location_permission_status()
+            };
             if status == OsPermissionStatus::NotDetermined {
-                if cfg!(test) {
+                if cfg!(test) && test_mode == 0 {
                     return false;
                 }
                 let (reply_tx, reply_rx) = flume::bounded::<DesktopLocationDecision>(1);
                 if self.location_prompt_tx.send(reply_tx).is_err() {
                     return false;
                 }
-                match reply_rx.recv_timeout(Duration::from_secs(45)) {
+                let wait_dur = if cfg!(test) {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(45)
+                };
+                match reply_rx.recv_timeout(wait_dur) {
                     Ok(DesktopLocationDecision::AllowAlways) => {
                         let _ = self.secure_set(
                             LOCATION_PERM_KEYSTORE_KEY.to_string(),
@@ -672,8 +701,13 @@ impl DesktopPlatformHost {
                         self.session_location_perm.store(1, Ordering::Release);
                         status = OsPermissionStatus::Granted;
                     }
-                    Ok(DesktopLocationDecision::Deny) | Err(_) => {
+                    Ok(DesktopLocationDecision::Deny) => {
                         self.session_location_perm.store(2, Ordering::Release);
+                        return false;
+                    }
+                    Err(_) => {
+                        // Prompt timed out or channel dropped without an explicit Deny:
+                        // leave `session_location_perm` undetermined so retrying prompts again.
                         return false;
                     }
                 }
@@ -682,10 +716,47 @@ impl DesktopPlatformHost {
                 return false;
             }
 
+            #[cfg(test)]
+            if test_mode > 0 {
+                if test_mode == 2 {
+                    if let Some(node) = self.node_weak.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                        let _ = node.sync_native_location(NativeLocationRecord {
+                            lat: 35.6812,
+                            lon: 139.7671,
+                            timestamp_ms: 1_798_800_000_000,
+                            accuracy_m: Some(12.0),
+                            altitude_m: None,
+                            vertical_accuracy_m: None,
+                            speed_mps: None,
+                            speed_accuracy_mps: None,
+                            heading_deg: None,
+                            heading_accuracy_deg: None,
+                            floor: None,
+                            provider: Some("test_portal".to_string()),
+                            is_mock: Some(true),
+                            msl_altitude_m: None,
+                            msl_altitude_accuracy_m: None,
+                            elapsed_realtime_ns: None,
+                            elapsed_realtime_uncertainty_ns: None,
+                            satellites: None,
+                            network_location_type: None,
+                            ellipsoidal_altitude_m: None,
+                            is_produced_by_accessory: None,
+                            description: Some("Synthetic test fix".to_string()),
+                            extras: Vec::new(),
+                        });
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            ensure_linux_desktop_entry_installed();
+
             let Some(node_weak) = self.node_weak.lock().unwrap().clone() else {
                 return false;
             };
-            {
+            let startup_rx = {
                 let mut g = self.location_stop_tx.lock().unwrap();
                 if let Some(ref existing) = *g {
                     if !existing.is_closed() {
@@ -693,6 +764,7 @@ impl DesktopPlatformHost {
                     }
                 }
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                let (startup_tx, startup_rx) = flume::bounded::<bool>(1);
                 *g = Some(stop_tx);
                 let _ = std::thread::Builder::new()
                     .name("subverse-linux-location".to_string())
@@ -701,14 +773,59 @@ impl DesktopPlatformHost {
                             .enable_all()
                             .build()
                         else {
+                            let _ = startup_tx.send(false);
                             return;
                         };
-                        rt.block_on(run_linux_location_worker(node_weak, stop_rx));
+                        rt.block_on(run_linux_location_worker(node_weak, stop_rx, startup_tx));
                     });
+                startup_rx
+            };
+            match startup_rx.recv_timeout(Duration::from_secs(38)) {
+                Ok(true) => true,
+                _ => {
+                    if let Some(stop_tx) = self.location_stop_tx.lock().unwrap().take() {
+                        let _ = stop_tx.send(true);
+                    }
+                    false
+                }
             }
-            true
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_entry_installed() {
+    if cfg!(test) {
+        return;
+    }
+    let apps_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|base| base.join("applications"));
+    let Some(apps_dir) = apps_dir else {
+        return;
+    };
+    let entry_path = apps_dir.join("org.skyrod.subverse.desktop");
+    if entry_path.exists() {
+        return;
+    }
+    let _ = fs::create_dir_all(&apps_dir);
+    let exe_str = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subverse-desktop".to_string());
+    let contents = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=Subverse\n\
+         Comment=Decentralized Post-Quantum Messaging & Workspace\n\
+         Exec={exe_str}\n\
+         Terminal=false\n\
+         Categories=Network;InstantMessaging;\n\
+         X-Geoclue-Reason=Read or share your current or live location when requested in Subverse.\n"
+    );
+    let _ = fs::write(&entry_path, contents);
 }
 
 #[cfg(target_os = "linux")]
@@ -719,19 +836,38 @@ fn linux_location_backend_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalLocationOutcome {
+    StartedWithFix,
+    RejectedOrNoFix,
+    PortalUnavailable,
+}
+
+#[cfg(target_os = "linux")]
 async fn run_linux_location_worker(
     node_weak: Weak<SubverseNode>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    startup_tx: flume::Sender<bool>,
 ) {
     // 1. Try XDG Desktop Portal `org.freedesktop.portal.Location` on the session bus first.
-    if run_xdg_portal_location_session(&node_weak, &mut stop_rx).await {
-        return;
+    match run_xdg_portal_location_session(&node_weak, &mut stop_rx, &startup_tx).await {
+        PortalLocationOutcome::StartedWithFix => return,
+        PortalLocationOutcome::RejectedOrNoFix => {
+            // Portal handled the request and either the user/OS rejected permission or the
+            // underlying location daemon produced no fix; do not double-wait on GeoClue2.
+            let _ = startup_tx.send(false);
+            return;
+        }
+        PortalLocationOutcome::PortalUnavailable => {}
     }
     if *stop_rx.borrow() {
+        let _ = startup_tx.send(false);
         return;
     }
-    // 2. Fall back to system GeoClue2 (`org.freedesktop.GeoClue2`) if Portal Location isn't active.
-    let _ = run_geoclue2_location_session(&node_weak, &mut stop_rx).await;
+    // 2. Fall back to system GeoClue2 (`org.freedesktop.GeoClue2`) on non-portal desktops.
+    if !run_geoclue2_location_session(&node_weak, &mut stop_rx, &startup_tx).await {
+        let _ = startup_tx.send(false);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -914,15 +1050,35 @@ fn portal_map_to_location_record(
 }
 
 #[cfg(target_os = "linux")]
+fn xdg_portal_sender_slug(conn: &zbus::Connection) -> Option<String> {
+    let unique = conn.unique_name()?;
+    Some(
+        unique
+            .as_str()
+            .trim_start_matches(':')
+            .chars()
+            .map(|c| if c == '.' { '_' } else { c })
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
 async fn run_xdg_portal_location_session(
     node_weak: &Weak<SubverseNode>,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> bool {
+    startup_tx: &flume::Sender<bool>,
+) -> PortalLocationOutcome {
     use iced::futures::StreamExt;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use std::sync::atomic::AtomicU64;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-    let Ok(conn) = zbus::Connection::session().await else {
-        return false;
+    static PORTAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), zbus::Connection::session()).await else {
+        return PortalLocationOutcome::PortalUnavailable;
+    };
+    let Some(sender_slug) = xdg_portal_sender_slug(&conn) else {
+        return PortalLocationOutcome::PortalUnavailable;
     };
     let Ok(portal) = zbus::Proxy::new(
         &conn,
@@ -932,116 +1088,201 @@ async fn run_xdg_portal_location_session(
     )
     .await
     else {
-        return false;
+        return PortalLocationOutcome::PortalUnavailable;
     };
     let Ok(mut loc_signals) = portal.receive_signal("LocationUpdated").await else {
-        return false;
+        return PortalLocationOutcome::PortalUnavailable;
     };
 
-    let token_id = std::process::id();
-    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let session_token = format!("subverse_loc_sess_{token_id}");
-    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-    create_opts.insert("distance-threshold", Value::from(0u32));
-    create_opts.insert("time-threshold", Value::from(1u32));
-    create_opts.insert("accuracy", Value::from(4u32)); // EXACT
+    let pid = std::process::id();
+    let seq = PORTAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let create_req_token = format!("subverse_loc_creq_{pid}_{seq}");
+    let session_token = format!("subverse_loc_sess_{pid}_{seq}");
+    let start_req_token = format!("subverse_loc_sreq_{pid}_{seq}");
 
-    let Ok(session_path) = portal
-        .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
-        .await
-    else {
-        return false;
-    };
+    let create_req_path =
+        format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{create_req_token}");
+    let fallback_session_path =
+        format!("/org/freedesktop/portal/desktop/session/{sender_slug}/{session_token}");
+    let start_req_path =
+        format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{start_req_token}");
 
-    let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let req_token = format!("subverse_loc_start_{token_id}");
-    start_opts.insert("handle_token", Value::from(req_token.as_str()));
-    let Ok(req_path) = portal
-        .call::<_, _, OwnedObjectPath>("Start", &(&session_path, "", start_opts))
-        .await
-    else {
-        return false;
-    };
-
-    // Listen to Request.Response so if the user denies or portal rejects Start, we bail out cleanly.
-    let mut req_signals = zbus::Proxy::new(
+    let create_req_proxy_opt = zbus::Proxy::new(
         &conn,
         "org.freedesktop.portal.Desktop",
-        req_path.as_str(),
-        "org.freedesktop.portal.Request",
-    )
-    .await
-    .ok()
-    .and_then(|p| futures_lite_or_none(p));
-
-    async fn close_portal_session(conn: &zbus::Connection, session_path: &OwnedObjectPath) {
-        if let Ok(sess) = zbus::Proxy::new(
-            conn,
-            "org.freedesktop.portal.Desktop",
-            session_path.as_str(),
-            "org.freedesktop.portal.Session",
-        )
-        .await
-        {
-            let _: Result<(), _> = sess.call("Close", &()).await;
-        }
-    }
-
-    let _ = &mut req_signals;
-    let req_proxy_opt = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        req_path.as_str(),
+        create_req_path.as_str(),
         "org.freedesktop.portal.Request",
     )
     .await
     .ok();
-    let mut resp_stream_opt = match req_proxy_opt {
-        Some(ref rp) => rp.receive_signal("Response").await.ok(),
+    let mut create_resp_stream_opt = match create_req_proxy_opt.as_ref() {
+        Some(p) => p.receive_signal("Response").await.ok(),
         None => None,
     };
 
+    // Per `org.freedesktop.portal.Location` v1:
+    // - `CreateSession` takes `session_handle_token`, `distance-threshold`, `time-threshold`,
+    //   and `accuracy` (`5` = `EXACT`) and returns the `Session` object path directly (`out o`).
+    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+    create_opts.insert("distance-threshold", Value::from(0u32));
+    create_opts.insert("time-threshold", Value::from(1u32));
+    create_opts.insert("accuracy", Value::from(5u32)); // EXACT
+
+    let Ok(Ok(created_handle)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        portal.call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,)),
+    )
+    .await
+    else {
+        return PortalLocationOutcome::PortalUnavailable;
+    };
+
+    let session_path_str: String = if created_handle.as_str().contains("/session/") {
+        created_handle.as_str().to_string()
+    } else if let Some(ref mut resp_stream) = create_resp_stream_opt {
+        match tokio::time::timeout(Duration::from_secs(4), resp_stream.next()).await {
+            Ok(Some(msg)) => {
+                let Ok((code, details)) = msg
+                    .body()
+                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                else {
+                    return PortalLocationOutcome::PortalUnavailable;
+                };
+                if code != 0 {
+                    return PortalLocationOutcome::RejectedOrNoFix;
+                }
+                details
+                    .get("session_handle")
+                    .and_then(|v| match &**v {
+                        Value::Str(s) if !s.is_empty() => Some(s.to_string()),
+                        Value::ObjectPath(p) => Some(p.as_str().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or(fallback_session_path)
+            }
+            _ => return PortalLocationOutcome::PortalUnavailable,
+        }
+    } else {
+        created_handle.as_str().to_string()
+    };
+    drop(create_resp_stream_opt);
+
+    let Ok(session_obj_path) = ObjectPath::try_from(session_path_str.as_str()) else {
+        return PortalLocationOutcome::PortalUnavailable;
+    };
+    let session_owned_path = OwnedObjectPath::from(session_obj_path);
+
+    async fn close_portal_session(conn: &zbus::Connection, session_path: &str) {
+        if let Ok(sess) = zbus::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            session_path,
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), sess.call::<_, _, ()>("Close", &())).await;
+        }
+    }
+
+    // Subscribe to `Start`'s `org.freedesktop.portal.Request::Response` BEFORE calling `Start`.
+    let Ok(start_req_proxy) = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        start_req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    else {
+        close_portal_session(&conn, &session_path_str).await;
+        return PortalLocationOutcome::PortalUnavailable;
+    };
+    let Ok(mut start_resp_stream) = start_req_proxy.receive_signal("Response").await else {
+        close_portal_session(&conn, &session_path_str).await;
+        return PortalLocationOutcome::PortalUnavailable;
+    };
+
+    let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    start_opts.insert("handle_token", Value::from(start_req_token.as_str()));
+    if tokio::time::timeout(
+        Duration::from_secs(4),
+        portal.call::<_, _, OwnedObjectPath>("Start", &(&session_owned_path, "", start_opts)),
+    )
+    .await
+    .map(|r| r.is_ok())
+    != Ok(true)
+    {
+        close_portal_session(&conn, &session_path_str).await;
+        return PortalLocationOutcome::PortalUnavailable;
+    }
+
+    let mut start_confirmed = false;
     let mut got_any_fix = false;
+    // Allow up to 30s while waiting for `Start`'s Request::Response (in case the desktop
+    // environment displays a native system permission dialog), then tighten to 6s once `Start`
+    // confirms `code == 0` so disabled/unavailable location providers fail promptly.
+    let mut initial_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    let finish = |got_fix: bool| -> PortalLocationOutcome {
+        if got_fix {
+            PortalLocationOutcome::StartedWithFix
+        } else {
+            PortalLocationOutcome::RejectedOrNoFix
+        }
+    };
+
     loop {
         if *stop_rx.borrow() || node_weak.strong_count() == 0 {
-            close_portal_session(&conn, &session_path).await;
-            return true;
+            close_portal_session(&conn, &session_path_str).await;
+            return finish(got_any_fix);
         }
         tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
-                    close_portal_session(&conn, &session_path).await;
-                    return true;
+                    close_portal_session(&conn, &session_path_str).await;
+                    return finish(got_any_fix);
                 }
             }
+            _ = tokio::time::sleep_until(initial_deadline), if !got_any_fix => {
+                close_portal_session(&conn, &session_path_str).await;
+                return PortalLocationOutcome::RejectedOrNoFix;
+            }
             Some(resp_msg) = async {
-                match resp_stream_opt.as_mut() {
-                    Some(s) => s.next().await,
-                    None => std::future::pending().await,
+                if start_confirmed {
+                    std::future::pending().await
+                } else {
+                    start_resp_stream.next().await
                 }
             } => {
-                resp_stream_opt = None;
+                start_confirmed = true;
                 if let Ok((code, _details)) = resp_msg.body().deserialize::<(u32, HashMap<String, OwnedValue>)>() {
                     if code != 0 {
-                        close_portal_session(&conn, &session_path).await;
-                        return false;
+                        close_portal_session(&conn, &session_path_str).await;
+                        return PortalLocationOutcome::RejectedOrNoFix;
                     }
+                }
+                if !got_any_fix {
+                    initial_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 }
             }
             sig_opt = loc_signals.next() => {
                 let Some(sig) = sig_opt else {
-                    close_portal_session(&conn, &session_path).await;
-                    return got_any_fix;
+                    close_portal_session(&conn, &session_path_str).await;
+                    return finish(got_any_fix);
                 };
                 if let Ok((sig_sess, props)) = sig.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>() {
-                    if sig_sess == session_path {
+                    if sig_sess.as_str() == session_path_str {
                         if let Some(rec) = portal_map_to_location_record(&props, "xdg_portal") {
-                            got_any_fix = true;
+                            if !got_any_fix {
+                                got_any_fix = true;
+                                let _ = startup_tx.send(true);
+                            }
                             if let Some(node) = node_weak.upgrade() {
                                 let _ = node.sync_native_location(rec);
                             } else {
-                                close_portal_session(&conn, &session_path).await;
-                                return true;
+                                close_portal_session(&conn, &session_path_str).await;
+                                return PortalLocationOutcome::StartedWithFix;
                             }
                         }
                     }
@@ -1049,11 +1290,6 @@ async fn run_xdg_portal_location_session(
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn futures_lite_or_none<T>(_v: T) -> Option<()> {
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1084,11 +1320,12 @@ async fn read_geoclue_location_object(
 async fn run_geoclue2_location_session(
     node_weak: &Weak<SubverseNode>,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+    startup_tx: &flume::Sender<bool>,
 ) -> bool {
     use iced::futures::StreamExt;
     use zbus::zvariant::OwnedObjectPath;
 
-    let Ok(conn) = zbus::Connection::system().await else {
+    let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), zbus::Connection::system()).await else {
         return false;
     };
     let Ok(mgr) = zbus::Proxy::new(
@@ -1101,7 +1338,12 @@ async fn run_geoclue2_location_session(
     else {
         return false;
     };
-    let Ok(client_path) = mgr.call::<_, _, OwnedObjectPath>("GetClient", &()).await else {
+    let Ok(Ok(client_path)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        mgr.call::<_, _, OwnedObjectPath>("GetClient", &()),
+    )
+    .await
+    else {
         return false;
     };
     let Ok(client) = zbus::Proxy::new(
@@ -1120,22 +1362,30 @@ async fn run_geoclue2_location_session(
     let _ = client.set_property("TimeThreshold", 1u32).await;
 
     let Ok(mut loc_signals) = client.receive_signal("LocationUpdated").await else {
-        let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), mgr.call::<_, _, ()>("DeleteClient", &(&client_path,))).await;
         return false;
     };
-    if client.call::<_, _, ()>("Start", &()).await.is_err() {
-        let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
+    if tokio::time::timeout(Duration::from_secs(6), client.call::<_, _, ()>("Start", &()))
+        .await
+        .map(|r| r.is_ok())
+        != Ok(true)
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(2), mgr.call::<_, _, ()>("DeleteClient", &(&client_path,))).await;
         return false;
     };
 
+    let mut got_any_fix = false;
     if let Ok(initial_loc) = client.get_property::<OwnedObjectPath>("Location").await {
         if let Some(rec) = read_geoclue_location_object(&conn, initial_loc.as_str()).await {
+            got_any_fix = true;
+            let _ = startup_tx.send(true);
             if let Some(node) = node_weak.upgrade() {
                 let _ = node.sync_native_location(rec);
             }
         }
     }
 
+    let initial_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         if *stop_rx.borrow() || node_weak.strong_count() == 0 {
             break;
@@ -1146,12 +1396,19 @@ async fn run_geoclue2_location_session(
                     break;
                 }
             }
+            _ = tokio::time::sleep_until(initial_deadline), if !got_any_fix => {
+                break;
+            }
             sig_opt = loc_signals.next() => {
                 let Some(sig) = sig_opt else {
                     break;
                 };
                 if let Ok((_old_path, new_path)) = sig.body().deserialize::<(OwnedObjectPath, OwnedObjectPath)>() {
                     if let Some(rec) = read_geoclue_location_object(&conn, new_path.as_str()).await {
+                        if !got_any_fix {
+                            got_any_fix = true;
+                            let _ = startup_tx.send(true);
+                        }
                         if let Some(node) = node_weak.upgrade() {
                             let _ = node.sync_native_location(rec);
                         } else {
@@ -1163,7 +1420,7 @@ async fn run_geoclue2_location_session(
         }
     }
 
-    let _: Result<(), _> = client.call("Stop", &()).await;
-    let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
-    true
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.call::<_, _, ()>("Stop", &())).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr.call::<_, _, ()>("DeleteClient", &(&client_path,))).await;
+    got_any_fix
 }

@@ -1424,10 +1424,16 @@ impl SubverseDesktop {
             .padding([4, 10])
             .style(subtle_button(dark, false, 6.0))
             .on_press(Message::ClearEditor);
-        let eval_btn = button(text("▶ Eval (Ctrl+Enter)").size(12))
-            .padding([4, 12])
-            .style(primary_button(dark, 6.0))
-            .on_press(Message::RunEditor);
+        let eval_btn = if self.eval_in_flight {
+            button(text("⏳ Running…").size(12))
+                .padding([4, 12])
+                .style(subtle_button(dark, false, 6.0))
+        } else {
+            button(text("▶ Eval (Ctrl+Enter)").size(12))
+                .padding([4, 12])
+                .style(primary_button(dark, 6.0))
+                .on_press(Message::RunEditor)
+        };
 
         let mut spec_col = column![].spacing(6).width(Length::Fill);
 

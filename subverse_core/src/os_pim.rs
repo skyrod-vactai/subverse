@@ -123,6 +123,7 @@ struct ActiveLocationShareEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct LocationWatchOptions {
     pub until_ms: Option<i64>,
+    pub duration_ms: Option<u64>,
     pub min_interval_ms: u64,
     pub min_distance_m: f64,
     pub buffer_cap: usize,
@@ -132,6 +133,7 @@ impl Default for LocationWatchOptions {
     fn default() -> Self {
         Self {
             until_ms: None,
+            duration_ms: None,
             min_interval_ms: 0,
             min_distance_m: 0.0,
             buffer_cap: 1,
@@ -466,6 +468,10 @@ impl OsPimHub {
     ) {
         let opts = parse_location_watch_options(&arg);
         let now_ms = now_epoch_ms();
+        if opts.duration_ms == Some(0) {
+            drop(tx);
+            return;
+        }
         if let Some(until_ms) = opts.until_ms {
             if until_ms <= now_ms {
                 // Already expired: dropping `tx` immediately signals `[]` (`🔳`) EOF to taker.
@@ -473,11 +479,6 @@ impl OsPimHub {
                 return;
             }
         }
-
-        let deadline_opt = opts.until_ms.map(|until_ms| {
-            let rem_ms = (until_ms - now_ms).max(1) as u64;
-            tokio::time::Instant::now() + Duration::from_millis(rem_ms)
-        });
 
         node.os_pim_hub
             .location
@@ -495,7 +496,7 @@ impl OsPimHub {
             let _sub_guard = sub_guard;
             let (hub_tx, hub_rx) = flume::unbounded::<StampedLocationFix>();
 
-            let (warm_fix, started_ok, perm_after) = {
+            let (warm_fix, started_ok) = {
                 let loc_slot = &node.os_pim_hub.location;
                 let _init_guard = loc_slot.init_lock.lock().await;
 
@@ -527,21 +528,33 @@ impl OsPimHub {
                         }
                     }
                 }
-                let perm_now = node.host.os_permission_status(OsDataDomain::Location);
-                (warm, ok, perm_now)
+                (warm, ok)
             };
 
-            if !started_ok
-                && warm_fix.is_none()
-                && matches!(
-                    perm_after,
-                    OsPermissionStatus::Denied | OsPermissionStatus::Unsupported
-                )
-            {
-                // Permission denied or platform lacks location hardware: close pipe (`[]` / `🔳`).
+            if !started_ok && warm_fix.is_none() {
+                // Permission denied, unsupported, or OS location provider failed to start:
+                // close pipe (`[]` / `🔳`) immediately instead of hanging forever.
                 drop(tx);
                 return;
             }
+
+            // Compute deadline AFTER any blocking permission prompt so user prompt review time
+            // does not consume a relative `duration_ms` window.
+            let post_init_ms = now_epoch_ms();
+            let deadline_opt = if let Some(until_ms) = opts.until_ms {
+                if until_ms <= post_init_ms {
+                    drop(tx);
+                    return;
+                }
+                Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis((until_ms - post_init_ms).max(1) as u64),
+                )
+            } else {
+                opts.duration_ms.map(|dur_ms| {
+                    tokio::time::Instant::now() + Duration::from_millis(dur_ms.max(1))
+                })
+            };
 
             let mut last_delivered: Option<NativeLocationRecord> = None;
             let mut last_delivered_ms: Option<i64> = None;
@@ -862,27 +875,78 @@ fn extract_until_ms_from_entries(entries: &BTreeMap<String, Item>, now_ms: i64) 
     None
 }
 
+fn extract_relative_duration_ms_from_entries(entries: &BTreeMap<String, Item>) -> Option<u64> {
+    if let Some(d_ms) = entries
+        .get("duration_ms")
+        .or_else(|| entries.get("duration-ms"))
+        .and_then(item_as_i64)
+    {
+        return Some(d_ms.max(0) as u64);
+    }
+    if let Some(d_s) = entries
+        .get("duration_secs")
+        .or_else(|| entries.get("duration-secs"))
+        .or_else(|| entries.get("seconds"))
+        .and_then(item_as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Some((d_s * 1_000.0).round() as u64);
+    }
+    if let Some(d_m) = entries
+        .get("duration_mins")
+        .or_else(|| entries.get("duration-mins"))
+        .or_else(|| entries.get("minutes"))
+        .and_then(item_as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Some((d_m * 60_000.0).round() as u64);
+    }
+    if let Some(d_h) = entries
+        .get("hours")
+        .and_then(item_as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Some((d_h * 3_600_000.0).round() as u64);
+    }
+    if let Some(dur_item) = entries.get("duration") {
+        if let Some(ms) = item_as_i64(dur_item) {
+            return Some(ms.max(0) as u64);
+        }
+        if let Some(s) = item_as_str(dur_item).and_then(|raw| parse_human_duration_ms(&raw)) {
+            return Some(s.max(0) as u64);
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_location_watch_options(arg: &Item) -> LocationWatchOptions {
-    let now_ms = now_epoch_ms();
     let mut opts = LocationWatchOptions::default();
     if let Some(ms) = item_as_i64(arg) {
-        if ms > 0 {
-            opts.until_ms = Some(now_ms.saturating_add(ms));
-        } else if ms == 0 {
-            opts.until_ms = Some(now_ms);
+        if ms >= 0 {
+            opts.duration_ms = Some(ms as u64);
         }
         return opts;
     }
     if let Some(raw_s) = item_as_str(arg) {
         if let Some(ms) = parse_human_duration_ms(&raw_s) {
-            opts.until_ms = Some(now_ms.saturating_add(ms));
+            opts.duration_ms = Some(ms.max(0) as u64);
         }
         return opts;
     }
     let Some(entries) = extract_assoc_entries(arg) else {
         return opts;
     };
-    opts.until_ms = extract_until_ms_from_entries(&entries, now_ms);
+    if let Some(u) = entries
+        .get("until_ms")
+        .or_else(|| entries.get("until-ms"))
+        .or_else(|| entries.get("expires_at_ms"))
+        .or_else(|| entries.get("expires-at-ms"))
+        .and_then(item_as_i64)
+    {
+        opts.until_ms = Some(u);
+    } else {
+        opts.duration_ms = extract_relative_duration_ms_from_entries(&entries);
+    }
     if let Some(iv) = entries
         .get("min_interval_ms")
         .or_else(|| entries.get("min-interval-ms"))

@@ -15818,6 +15818,7 @@ END:VCARD\r\n";
         stop_calls: std::sync::atomic::AtomicU32,
         initial_fix: Mutex<Option<NativeLocationRecord>>,
         deny_prompt: std::sync::atomic::AtomicBool,
+        provider_unavailable: std::sync::atomic::AtomicBool,
         node_ref: Mutex<Option<Weak<SubverseNode>>>,
     }
 
@@ -15830,6 +15831,7 @@ END:VCARD\r\n";
                 stop_calls: std::sync::atomic::AtomicU32::new(0),
                 initial_fix: Mutex::new(initial),
                 deny_prompt: std::sync::atomic::AtomicBool::new(false),
+                provider_unavailable: std::sync::atomic::AtomicBool::new(false),
                 node_ref: Mutex::new(None),
             }
         }
@@ -15883,6 +15885,12 @@ END:VCARD\r\n";
                 return false;
             }
             *self.location_perm.lock().unwrap() = OsPermissionStatus::Granted;
+            if self
+                .provider_unavailable
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return false;
+            }
             if let Some(node) = self.node_ref.lock().unwrap().as_ref().and_then(Weak::upgrade) {
                 if let Some(fix) = self.initial_fix.lock().unwrap().clone() {
                     node.sync_native_location(fix);
@@ -16245,5 +16253,89 @@ END:VCARD\r\n";
         assert!(
             !post_after_close.ok,
             "closed live-location StreamIn must reject further writes after expiration/stop"
+        );
+    }
+
+    #[test]
+    fn os_location_denied_or_provider_unavailable_closes_immediately_without_hanging() {
+        // 1. User denies location permission prompt -> pipe closes immediately with `[]` (`🔳`)
+        //    and REPL `location` word returns a clean error without hanging or clobbering the stack.
+        let host_denied = Arc::new(MockLocationHost::new(None));
+        host_denied
+            .deny_prompt
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let node_denied = boot_location_test_node("denied_fast", host_denied);
+        onboard_pim_node(&node_denied, "Alice");
+
+        let t0 = std::time::Instant::now();
+        let raw_denied = node_denied.eval_kcats(
+            "workspace".to_string(),
+            r#"42 node [os location] 🔍 🔳 ask 📤 •🗑️ [] ="#.to_string(),
+        );
+        assert!(raw_denied.ok, "raw denied pipe take failed: {:?}", raw_denied.error_message);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "denied location pipe must close immediately without hanging"
+        );
+        {
+            let mut g = node_denied.inner.lock().unwrap();
+            let is_eof = g.env.stack.pop_front().unwrap();
+            assert!(mapper::item_as_bool(&is_eof), "expected empty list [] EOF");
+        }
+
+        let repl_denied = node_denied.eval_kcats("workspace".to_string(), "location".to_string());
+        assert!(!repl_denied.ok, "expected `location` to report an error when denied");
+        assert!(
+            repl_denied
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Location permission denied or OS location services unavailable"),
+            "unexpected error_message: {:?}",
+            repl_denied.error_message
+        );
+
+        // 2. Permission is `Granted`, AND OS location provider fails to start (e.g. Desktop OS
+        //    Location Services disabled / GeoClue2 unavailable): pipe MUST still close immediately
+        //    with `[]` instead of waiting forever!
+        let host_unavail = Arc::new(MockLocationHost::new(None));
+        *host_unavail.location_perm.lock().unwrap() = OsPermissionStatus::Granted;
+        host_unavail
+            .provider_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let node_unavail = boot_location_test_node("provider_unavail", host_unavail);
+        onboard_pim_node(&node_unavail, "Alice");
+
+        let t1 = std::time::Instant::now();
+        let raw_unavail = node_unavail.eval_kcats(
+            "workspace".to_string(),
+            r#"node [os location] 🔍 🔳 ask 📤 •🗑️ [] ="#.to_string(),
+        );
+        assert!(raw_unavail.ok, "raw unavailable pipe take failed: {:?}", raw_unavail.error_message);
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "Granted-permission location pipe must close immediately when OS provider fails to start"
+        );
+        {
+            let mut g = node_unavail.inner.lock().unwrap();
+            let is_eof = g.env.stack.pop_front().unwrap();
+            assert!(mapper::item_as_bool(&is_eof), "expected empty list [] EOF");
+        }
+
+        let t2 = std::time::Instant::now();
+        let repl_unavail = node_unavail.eval_kcats("workspace".to_string(), "location".to_string());
+        assert!(
+            !repl_unavail.ok && t2.elapsed() < Duration::from_secs(2),
+            "`location` REPL word must fail immediately instead of hanging when provider fails: {:?}",
+            repl_unavail
+        );
+        assert!(
+            repl_unavail
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Location permission denied or OS location services unavailable"),
+            "unexpected error_message: {:?}",
+            repl_unavail.error_message
         );
     }

@@ -391,13 +391,15 @@ impl SubverseDesktop {
         }
     }
 
-    pub(crate) fn eval_code(&mut self, code: String) {
-        let trimmed = code.trim().to_string();
-        if trimmed.is_empty() {
-            return;
+    pub(crate) fn apply_eval_outcome(&mut self, outcome: EvalOutcome) {
+        self.eval_in_flight = false;
+        if self
+            .status_note
+            .as_deref()
+            .is_some_and(|s| s.starts_with("⏳ Evaluating"))
+        {
+            self.status_note = None;
         }
-        self.mark_weave_user_submit();
-        let outcome = self.node.eval_kcats(self.active_context_id(), trimmed);
         if outcome.ok {
             self.last_error = None;
             self.selected_slot = 0;
@@ -406,6 +408,60 @@ impl SubverseDesktop {
         }
         self.refresh_stack_and_suggestions();
         self.refresh_weaves();
+    }
+
+    pub(crate) fn begin_eval_code_async(
+        &mut self,
+        code: String,
+    ) -> Option<impl std::future::Future<Output = Message> + Send + 'static> {
+        if self.eval_in_flight {
+            return None;
+        }
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.mark_weave_user_submit();
+        self.eval_in_flight = true;
+        let preview: String = trimmed.chars().take(36).collect();
+        self.status_note = Some(format!("⏳ Evaluating `{preview}`…"));
+        let node = Arc::clone(&self.node);
+        let ctx = self.active_context_id();
+        Some(async move {
+            let outcome = tokio::task::spawn_blocking(move || node.eval_kcats(ctx, trimmed))
+                .await
+                .unwrap_or_else(|e| EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Evaluation task failed: {e}")),
+                    stack_depth: 0,
+                });
+            Message::EvalFinished { outcome }
+        })
+    }
+
+    pub(crate) fn eval_code_async(&mut self, code: String) -> Task<Message> {
+        match self.begin_eval_code_async(code) {
+            Some(fut) => Task::perform(fut, std::convert::identity),
+            None => Task::none(),
+        }
+    }
+
+    pub(crate) fn eval_code(&mut self, code: String) -> Task<Message> {
+        #[cfg(test)]
+        {
+            let trimmed = code.trim().to_string();
+            if trimmed.is_empty() {
+                return Task::none();
+            }
+            self.mark_weave_user_submit();
+            let outcome = self.node.eval_kcats(self.active_context_id(), trimmed);
+            self.apply_eval_outcome(outcome);
+            return Task::none();
+        }
+        #[cfg(not(test))]
+        {
+            self.eval_code_async(code)
+        }
     }
 
     pub(crate) fn title(&self) -> String {
@@ -1121,7 +1177,7 @@ impl SubverseDesktop {
             }
 
             Message::RunWord(code) => {
-                self.eval_code(code);
+                return self.eval_code(code);
             }
 
             Message::InsertWord(word) => {
@@ -1144,7 +1200,7 @@ impl SubverseDesktop {
 
             Message::ChipWordClicked(word) => {
                 if self.editor.text().trim().is_empty() {
-                    self.eval_code(word);
+                    return self.eval_code(word);
                 } else {
                     return self.update(Message::InsertWord(word));
                 }
@@ -1360,16 +1416,23 @@ impl SubverseDesktop {
             }
 
             Message::RunEditor => {
+                if self.eval_in_flight {
+                    return Task::none();
+                }
                 let code = self.editor.text();
                 if !code.trim().is_empty() {
-                    self.eval_code(code);
                     self.editor = text_editor::Content::new();
                     self.history_cursor = None;
                     self.inspected_word = None;
                     self.completions.clear();
                     self.completion_index = None;
                     self.refresh_draft_help();
+                    return self.eval_code(code);
                 }
+            }
+
+            Message::EvalFinished { outcome } => {
+                self.apply_eval_outcome(outcome);
             }
 
             Message::ClearEditor => {
@@ -1575,8 +1638,7 @@ impl SubverseDesktop {
                 } => {
                     if self.selected_slot == 0 {
                         if let Some(expr) = kcats_expr {
-                            self.eval_code(expr);
-                            return Task::none();
+                            return self.eval_code(expr);
                         }
                     }
                     if let Some(handle) = item_handle {

@@ -170,6 +170,7 @@ enum Message {
     HistoryNext,
     LoadEditorText(String),
     RunEditor,
+    EvalFinished { outcome: EvalOutcome },
     ClearEditor,
     DismissError,
     RelayInputChanged(String),
@@ -347,6 +348,8 @@ pub(crate) struct LocationShareModalState {
 
 struct SubverseDesktop {
     node: Arc<SubverseNode>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    host: Arc<DesktopPlatformHost>,
     event_rx: flume::Receiver<NodeEvent>,
     location_prompt_rx: flume::Receiver<flume::Sender<DesktopLocationDecision>>,
     db_path: PathBuf,
@@ -403,6 +406,7 @@ struct SubverseDesktop {
     weave_drop_target: Option<String>,
     stack_slot_drop_target: Option<u32>,
     editor: text_editor::Content,
+    eval_in_flight: bool,
     input_draft: String,
     relay_input: String,
     saved_relays: Vec<String>,
@@ -528,6 +532,7 @@ impl SubverseDesktop {
         let active_location_shares = node.active_location_shares();
         let app = Self {
             node,
+            host,
             event_rx,
             location_prompt_rx,
             db_path,
@@ -580,6 +585,7 @@ impl SubverseDesktop {
             weave_drop_target: None,
             stack_slot_drop_target: None,
             editor: text_editor::Content::new(),
+            eval_in_flight: false,
             input_draft: String::new(),
             relay_input: String::new(),
             saved_relays,

@@ -3664,3 +3664,109 @@
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }
+
+    #[test]
+    fn async_repl_location_prompts_modal_without_blocking_ui_thread() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_loc_async_{ns}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // Verify empty code returns Task::none() without setting eval_in_flight
+            let _ = app.eval_code_async("   ".to_string());
+            assert!(!app.eval_in_flight);
+
+            // 1. Mode 1: prompt over `location_prompt_tx`, verify non-blocking UI update + Deny
+            app.host.set_test_location_mode(1);
+            let eval_fut = app
+                .begin_eval_code_async("location".to_string())
+                .expect("eval future started");
+            assert!(
+                app.eval_in_flight,
+                "begin_eval_code_async must return immediately on the UI thread with eval_in_flight = true"
+            );
+            // Duplicate async submission while in-flight is ignored safely
+            let _ = app.eval_code_async("1 2 +".to_string());
+            let _ = app.view();
+
+            let eval_join = tokio::spawn(eval_fut);
+            let reply_tx = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                app.location_prompt_rx.recv_async(),
+            )
+            .await
+            .expect("prompt arrived before timeout")
+            .expect("location_prompt_rx open");
+
+            let _ = app.update(Message::LocationPermissionRequested(reply_tx));
+            assert!(
+                app.location_permission_prompt.is_some(),
+                "LocationPermissionRequested must open the Desktop permission modal"
+            );
+            let _ = app.view();
+
+            let _ = app.update(Message::AnswerLocationPermission(
+                crate::platform::DesktopLocationDecision::Deny,
+            ));
+            assert!(app.location_permission_prompt.is_none());
+
+            let finished_msg = tokio::time::timeout(std::time::Duration::from_secs(3), eval_join)
+                .await
+                .expect("Deny must unblock background eval immediately")
+                .expect("eval join ok");
+            let _ = app.update(finished_msg);
+            assert!(!app.eval_in_flight);
+            assert!(
+                app.last_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Location permission denied or OS location services unavailable"),
+                "expected clean error banner on Deny, got {:?}",
+                app.last_error
+            );
+            let _ = app.update(Message::DismissError);
+            assert!(app.stack.is_empty());
+
+            // 2. Mode 2: prompt over `location_prompt_tx`, click AllowSession, and receive Location on ToS!
+            app.host.set_test_location_mode(2);
+            let eval_fut2 = app
+                .begin_eval_code_async("location".to_string())
+                .expect("second eval future started");
+            assert!(app.eval_in_flight);
+            let eval_join2 = tokio::spawn(eval_fut2);
+
+            let reply_tx2 = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                app.location_prompt_rx.recv_async(),
+            )
+            .await
+            .expect("second prompt arrived")
+            .expect("location_prompt_rx open");
+
+            let _ = app.update(Message::LocationPermissionRequested(reply_tx2));
+            let _ = app.update(Message::AnswerLocationPermission(
+                crate::platform::DesktopLocationDecision::AllowSession,
+            ));
+
+            let finished_msg2 = tokio::time::timeout(std::time::Duration::from_secs(3), eval_join2)
+                .await
+                .expect("AllowSession must resolve `location` promptly")
+                .expect("eval 2 join ok");
+            let _ = app.update(finished_msg2);
+            assert!(!app.eval_in_flight);
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Location");
+            let _ = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

@@ -75,7 +75,10 @@
                   [definition [node [backup health] 🔍 🔳 ask 📤 •🗑️]]]]
   [location [[spec [🔳 [Location]]]
              [doc "Reads one current system Location fix from `node [os location]` (prompting for OS permission on first use, then releasing the watch pipe)."]
-             [definition [node [os location] 🔍 🔳 ask 📤 •🗑️]]]]
+             [definition [node [os location] 🔍 [[duration_ms 20000]] ask 📤 •🗑️
+                          [empty?] 🛡️
+                          [🗑️ 🗑️ "Location permission denied or OS location services unavailable." error fail]
+                          when ▶️]]]]
   [share-location [[spec [[[[integer string association list] duration-or-spec]] [pipe]]]
                    [doc "Creates a shared Location stream that appends live position updates until the duration expires (\"15m\", \"1h\", \"8h\", integer ms, 0/🔳 for snapshot, or options association) and closes automatically with [] via `node [os share-location]`."]
                    [definition [node [os share-location] 🔍 🔀 ask 📤 •🗑️]]]]
