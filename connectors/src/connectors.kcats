@@ -674,10 +674,11 @@
                  ⚖️ ▶️]]]]
   [flights-weave
    [[spec [[[item opts]] [association]]]
-    [doc "Builds a self-contained read-only Flight Tracker [type Weave] over the flights:catalog stream, displaying materialized current status, timeline alerts, and map Location trackpoints."]
+    [doc "Builds a self-contained read-only Flight Tracker [type Weave] over the flights:catalog stream, displaying an interactive flight map, materialized current status, timeline alerts, and map Location trackpoints."]
     [definition [[[pubkey] 🔍] 🛡️ [🗑️ [[catalog-cap 1️⃣]] 🎒 association] when ▶️
                  [catalog-cap] [] 🤹
-                 [[cat-cap [1️⃣ association]]] 🎒
+                 [[tile-publisher tile_publisher map-publisher map_publisher] [or or or "" or] 🤹] 🪄
+                 [[cat-cap [1️⃣ association]] [tile-pub [2️⃣]]] 🎒
                  [[[str-or-empty
                     [[string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]]
                    [norm-flight-query
@@ -704,12 +705,18 @@
                     [all-catalog-entries
                      [sync-catalog
                       [[c? FlightCatalogEntry]] [c?] graph-query [[c] 🔍] 🚜 ▶️]]
+                    [decorate-map-pub
+                     [tile-pub [📏 positive?] 🛡️ [🗑️ [tile_publisher] 🔀 assign] [🗑️] ⚖️ ▶️]]
                     [emit-entry
                      [👥 [status_stream] 🔍 [sync-cap-always] [] ↔️
                       👥 [track_stream] 🔍 [sync-cap-always] [] ↔️
                       [flight_id] 🔍 str-or-empty
                       👥 [[s? FlightState [[id 1️⃣]]] [order-by [s?.updated_at_ms desc]] [limit 1]] 🎒
                       [s?] graph-query [[s] 🔍] 🚜 ▶️
+                      [📏 positive?] 🛡️
+                      [🗑️ 👥 first map-card decorate-map-pub 🎁 🔀 🔗]
+                      []
+                      ⚖️ ▶️
                       over [[e? FlightEvent [[part_of 1️⃣]]] [order-by [e?.timestamp_ms asc]] [limit 25]] 🎒
                       [e?] graph-query [[e] 🔍] 🚜 ▶️
                       🔗
@@ -772,6 +779,27 @@
                   node [weaves send] 🔍 🔀 ask 📤 •🗑️ 🗑️]
                  [emit "[flight-send-weave exception] " 🔀 🔗 print 🗑️ 🗑️]
                  🩹 ▶️]]]]
+  [flight-resolve-map-publisher
+   [[spec [[[association st]] [item association]]]
+    [doc "Resolves and caches a co-hosted Map Tiles persona root address (or explicit [map-publisher] option) on st, returning (st' publisher-or-🔳)."]
+    [definition [👥 [[map_publisher] 🔍] [🗑️ 🔳] 🩹 ▶️
+                 [string?] 🛡️
+                 [🗑️ [📏 positive?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️]
+                 [🗑️ 👥 [[opts] 🔍 [map-publisher map_publisher tile-publisher tile_publisher] [or or or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
+                  [📏 positive?] 🛡️
+                  [🗑️]
+                  [🗑️ node [personas list] 🔍 🔳 ask liberator collect •🗑️
+                   [[label display_name] [or "" or] 🤹 •🗑️ "Map Tiles" =] 🧲 ▶️
+                   [📏 positive?] 🛡️
+                   [🗑️ first [address] 🔍]
+                   [🗑️ 🔳]
+                   ⚖️ ▶️]
+                  ⚖️ ▶️
+                  [string?] 🛡️
+                  [🗑️ [📏 positive?] 🛡️ [🗑️ 👥 [[map_publisher] 🔀 assign] 🪄] [🗑️ 🔳] ⚖️ ▶️]
+                  [🗑️ 🔳]
+                  ⚖️ ▶️]
+                 ⚖️ ▶️]]]]
   [flight-resolve-peer-weave
    [[spec [[[string peer-root] [string my-root]] [item]]]
     [doc "Finds the active peer DM weave_id owned by my-root for peer-root, or 🔳."]
@@ -855,9 +883,11 @@
                    over [track_cap] 🔍 [track_stream] 🔀 assign
                    timestamps 📤 •🗑️ [updated_at_ms] 🔀 assign
                    over [st catalog_pipe] 🔍 🔀 📮 🗑️
-                   ;; 5. Fan out materialized FlightStatus card + timeline alert messages to all follower weaves
+                   ;; 5. Fan out materialized FlightStatus card (with co-hosted Map Tiles publisher if available) + timeline alerts
                    ;; (Keep status_stream & track_stream on FlightState + FlightCatalogEntry so DM cards stay clean)
-                   👥 [ev card_record] 🔍
+                   👥 [st] 🔍 flight-resolve-map-publisher [[st] 🔀 assign] 🪄
+                   over [ev card_record] 🔍 🔀
+                   [over [flight_map] 🔍 [🗑️ [flight_map tile_publisher] 🔀 assign] [🗑️] ↔️] [] ↔️
                    [card_ready] 🔀 assign
                    👥 [ev] 🔍 [route flight_iata flight_id]
                    [[[type "ItemRef"] [target_id 3️⃣] [title 2️⃣] [excerpt 1️⃣]] 🎒 association]
@@ -898,11 +928,11 @@
                       [catalog_pipe] 🔀 assign
                       👥 [catalog_pipe] 🔍 stream-cap
                       [catalog_cap] 🔀 assign
-                      👥 [my_root] 🔍 [[role "public"] [persona 1️⃣]] 🎒 association
+                      flight-resolve-map-publisher
+                      over [catalog_cap] 🔍 [[catalog-cap 1️⃣] [tile-publisher 2️⃣]] 🎒 association flights-weave
+                      over [my_root] 🔍 [[role "public"] [persona 1️⃣]] 🎒 association
                       node [streams open] 🔍 🔀 ask 📤 •🗑️
-                      flight-status-module 📮
-                      over [catalog_cap] 🔍 [[catalog-cap 1️⃣]] 🎒 association flights-weave 📮
-                      🗑️
+                      flight-status-module 📮 🔀 📮 🗑️
                       ;; Stack: ( st )
                       👥 [opts] 🔍 flight-tracker-start [tracker] 🔀 assign
                       👥 [tracker cmd] 🔍 [cmd] 🔀 assign
@@ -925,7 +955,7 @@
                        [emit "[flight-service error] " 🔀 🔗 print]
                        🩹 ▶️]
                       ⏳ ▶️ 🗑️]
-                     [emit "[flight-service boot error] " 🔀 🔗 print over [ready_tx] 🔍 🔳 📮 🗑️ 🗑️]
+                     [emit "[flight-service boot error] " 🔀 🔗 print [ready_tx] 🔍 🔳 📮 🗑️]
                      🩹 ▶️]
                     pair [▶️] 🔗
                     "flight-status-service"
@@ -1133,7 +1163,7 @@
                         [emit "[map-service error] " 🔀 🔗 print]
                         🩹 ▶️]
                        ⏳ ▶️ 🗑️]
-                     [emit "[map-service boot error] " 🔀 🔗 print over [ready_tx] 🔍 🔳 📮 🗑️ 🗑️]
+                     [emit "[map-service boot error] " 🔀 🔗 print [ready_tx] 🔍 🔳 📮 🗑️]
                      🩹 ▶️]
                     pair [▶️] 🔗
                     "map-tiles-service"

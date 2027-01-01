@@ -707,9 +707,10 @@ pub fn render_map_card<'a>(
         dark,
     };
 
+    let vp_height = if show_actions { 320.0 } else { 240.0 };
     let map_canvas: Element<'a, UiAction> = Canvas::new(program)
         .width(Length::Fill)
-        .height(Length::Fixed(320.0))
+        .height(Length::Fixed(vp_height))
         .into();
 
     // Floating zoom / fit controls
@@ -816,11 +817,11 @@ pub fn render_map_card<'a>(
     ]
     .padding(8)
     .width(Length::Fill)
-    .height(Length::Fixed(320.0));
+    .height(Length::Fixed(vp_height));
 
     let viewport = container(stack![map_canvas, hud_overlay])
         .width(Length::Fill)
-        .height(Length::Fixed(320.0))
+        .height(Length::Fixed(vp_height))
         .clip(true)
         .style(move |_t: &iced::Theme| container::Style {
             border: Border {
@@ -830,6 +831,10 @@ pub fn render_map_card<'a>(
             },
             ..Default::default()
         });
+
+    if !show_actions {
+        return viewport.into();
+    }
 
     let card_body = column![header, viewport].spacing(8).width(Length::Fill);
 

@@ -501,6 +501,7 @@ public struct UiNodeView: View {
                 tracks: tracks,
                 itemHandle: node.itemHandle,
                 onStack: node.onStack,
+                isEmbedded: depth > 0,
                 nodeMap: nodeMap,
                 callbacks: callbacks
             )

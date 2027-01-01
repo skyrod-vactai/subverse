@@ -407,6 +407,28 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
         !all_text.contains("track_stream") && !all_text.contains("status_stream"),
         "DM FlightStatus card should not embed raw StreamView fields (status_stream/track_stream), got:\n{all_text}"
     );
+    assert!(
+        all_text.contains("Map") && all_text.contains("🛫") && all_text.contains("🛬") && all_text.contains("flown:"),
+        "materialized DM FlightStatus card must embed interactive [type Map] with origin/destination pins and flown polyline, got:\n{all_text}"
+    );
+
+    // Verify mapper.rs renders an embedded UiKind::Map node inside the DM weave's UiTree
+    let dm_items = phone.weave_items(dm_wid.clone());
+    let has_embedded_ui_map = dm_items.iter().any(|wi| {
+        wi.content.nodes.iter().any(|n| {
+            matches!(
+                &n.kind,
+                subverse_core::UiKind::Map { markers, tracks, .. }
+                    if markers.iter().any(|m| m.title == "SFO" && m.icon == "🛫")
+                        && markers.iter().any(|m| m.title == "JFK" && m.icon == "🛬")
+                        && !tracks.is_empty()
+            )
+        })
+    });
+    assert!(
+        has_embedded_ui_map,
+        "DM weave UiTree must contain an embedded UiKind::Map with SFO (🛫), JFK (🛬), and flown track"
+    );
 
     // Verify in-place replacement: only ONE FlightStatus card for flight:UA123:<today> in the weave!
     let flight_card_count = eval_ok(
@@ -499,8 +521,8 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
     );
     let weave_joined = weave_out.first().cloned().unwrap_or_default();
     assert!(
-        weave_joined.contains("FlightState") && weave_joined.contains("Location"),
-        "expected published Flight Tracker custom weave to display FlightState + Location trackpoint, got:\n{weave_joined}"
+        weave_joined.contains("Map") && weave_joined.contains("FlightState") && weave_joined.contains("Location"),
+        "expected published Flight Tracker custom weave to display Map + FlightState + Location trackpoint, got:\n{weave_joined}"
     );
 
     let track_sync_out = eval_ok(

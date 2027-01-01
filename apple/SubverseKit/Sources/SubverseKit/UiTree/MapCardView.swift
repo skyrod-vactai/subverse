@@ -112,6 +112,7 @@ struct MapCardView: View {
     let tracks: [UiMapTrack]
     let itemHandle: String?
     let onStack: Bool
+    let isEmbedded: Bool
     let nodeMap: [UInt32: UiNode]
     let callbacks: UiRenderCallbacks
 
@@ -137,6 +138,7 @@ struct MapCardView: View {
         tracks: [UiMapTrack],
         itemHandle: String?,
         onStack: Bool,
+        isEmbedded: Bool = false,
         nodeMap: [UInt32: UiNode],
         callbacks: UiRenderCallbacks
     ) {
@@ -151,6 +153,7 @@ struct MapCardView: View {
         self.tracks = tracks
         self.itemHandle = itemHandle
         self.onStack = onStack
+        self.isEmbedded = isEmbedded
         self.nodeMap = nodeMap
         self.callbacks = callbacks
         _centerLat = State(initialValue: initialCenterLat)
@@ -159,42 +162,53 @@ struct MapCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("🗺️")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title.isEmpty ? "Map" : title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text(subtitleSummary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    isExpandedSheet = true
-                } label: {
-                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+        Group {
+            if isEmbedded {
+                mapSurface(height: 230, fullscreen: false)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(.quaternary, lineWidth: 1)
+                    )
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("🗺️")
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(title.isEmpty ? "Map" : title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(subtitleSummary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            isExpandedSheet = true
+                        } label: {
+                            Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                if let handle = itemHandle {
-                    Button {
-                        callbacks.onPushHandle(handle)
-                    } label: {
-                        Image(systemName: onStack ? "checkmark.circle.fill" : "plus.circle")
+                        if let handle = itemHandle {
+                            Button {
+                                callbacks.onPushHandle(handle)
+                            } label: {
+                                Image(systemName: onStack ? "checkmark.circle.fill" : "plus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
-                    .buttonStyle(.borderless)
-                }
-            }
 
-            mapSurface(height: 300, fullscreen: false)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                    mapSurface(height: 300, fullscreen: false)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 14))
+            }
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 14))
         .onDisappear {
             callbacks.onCloseMapViewport?(mapId)
         }
@@ -297,11 +311,19 @@ struct MapCardView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    if !markers.isEmpty {
+                    if !markers.isEmpty || !tracks.isEmpty {
                         Button("⊡") {
                             centerLat = initialCenterLat
                             centerLon = initialCenterLon
                             zoom = min(max(initialZoom, minMapZoom), maxMapZoom)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if !fullscreen {
+                        Button("⛶") {
+                            isExpandedSheet = true
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

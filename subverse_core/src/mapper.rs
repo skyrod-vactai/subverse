@@ -3964,6 +3964,86 @@ impl<'a> ArenaBuilder<'a> {
                 }
             }
 
+            // If this item is a FlightState/FlightStatus carrying dep_lat/dep_lon or arr_lat/arr_lon,
+            // synthesize departure (`🛫`) and arrival (`🛬`) airport markers automatically.
+            if matches!(m_type_low.as_str(), "flightstate" | "flightstatus") {
+                let dep_pair = me
+                    .get("dep_lat")
+                    .and_then(item_as_f64)
+                    .zip(me.get("dep_lon").and_then(item_as_f64))
+                    .filter(|&(la, lo)| la.is_finite() && lo.is_finite() && !(la.abs() < 1e-6 && lo.abs() < 1e-6));
+                let arr_pair = me
+                    .get("arr_lat")
+                    .and_then(item_as_f64)
+                    .zip(me.get("arr_lon").and_then(item_as_f64))
+                    .filter(|&(la, lo)| la.is_finite() && lo.is_finite() && !(la.abs() < 1e-6 && lo.abs() < 1e-6));
+                let fid_base = me
+                    .get("id")
+                    .or_else(|| me.get("flight_id"))
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| "flight".to_string());
+                if let Some((dla, dlo)) = dep_pair {
+                    let clat = crate::maps::clamp_mercator_lat(dla);
+                    let wlon = crate::maps::wrap_mercator_lon(dlo);
+                    let dep_code = me
+                        .get("dep_iata")
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "DEP".to_string());
+                    let sub = format!("Departure · {clat:.4}, {wlon:.4}");
+                    let md = format!("# 🛫 {dep_code} · Departure\n\n**Coordinates:** `{clat:.4}, {wlon:.4}`");
+                    let mid = format!("dep:{fid_base}:{idx}");
+                    let doc_node = Some(self.build_synthesized_place_doc(&mid, &dep_code, &sub, &md));
+                    all_coords.push((clat, wlon));
+                    markers.push(UiMapMarker {
+                        marker_id: mid,
+                        lat: clat,
+                        lon: wlon,
+                        icon: "🛫".to_string(),
+                        color_hex: Some("#6366F1".to_string()),
+                        heading_deg: None,
+                        title: dep_code,
+                        subtitle: sub,
+                        summary_markdown: md,
+                        doc_node,
+                        citation_target: None,
+                        item_handle: None,
+                    });
+                }
+                if let Some((ala, alo)) = arr_pair {
+                    let clat = crate::maps::clamp_mercator_lat(ala);
+                    let wlon = crate::maps::wrap_mercator_lon(alo);
+                    let arr_code = me
+                        .get("arr_iata")
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "ARR".to_string());
+                    let is_landed = me
+                        .get("status")
+                        .and_then(item_as_str)
+                        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "landed" | "arrived"));
+                    let sub = format!("Arrival · {clat:.4}, {wlon:.4}");
+                    let md = format!("# 🛬 {arr_code} · Arrival\n\n**Coordinates:** `{clat:.4}, {wlon:.4}`");
+                    let mid = format!("arr:{fid_base}:{idx}");
+                    let doc_node = Some(self.build_synthesized_place_doc(&mid, &arr_code, &sub, &md));
+                    all_coords.push((clat, wlon));
+                    markers.push(UiMapMarker {
+                        marker_id: mid,
+                        lat: clat,
+                        lon: wlon,
+                        icon: "🛬".to_string(),
+                        color_hex: Some(if is_landed { "#22C55E" } else { "#F59E0B" }.to_string()),
+                        heading_deg: None,
+                        title: arr_code,
+                        subtitle: sub,
+                        summary_markdown: md,
+                        doc_node,
+                        citation_target: None,
+                        item_handle: None,
+                    });
+                }
+            }
+
             let coords_opt = extract_item_lat_lon(&me)
                 .or_else(|| db_track_pts.last().map(|&(la, lo, _)| (la, lo)));
             let Some((raw_lat, raw_lon)) = coords_opt else {

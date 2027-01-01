@@ -448,8 +448,8 @@ All publisher streams use `[batch-size 256] [skip-unchanged ✅]`, so re-running
   - `flights:catalog`: public catalog of `FlightCatalogEntry` records mapping `(flight_iata, flight_date)` to both stream capabilities.
   - `flight:<CODE>:<YYYY-MM-DD>`: public status stream storing materialized `FlightState` snapshots, diffed `FlightEvent` transitions, and a `has_track` edge pointing to the track sub-stream.
   - `flight:<CODE>:<YYYY-MM-DD>:track`: dedicated map **Location sub-stream** of deduplicated `[type Location]` trackpoints (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `hex`, `timestamp_ms`, `part_of`), referenced via `[track_stream <Stream>]` on `FlightState` and `FlightCatalogEntry` (plus the `has_track` graph edge) for future map widgets without cluttering chat bubbles.
-- **Hybrid UX (materialized state + timeline alerts)**:
-  - Sends one concise in-place updating `[type FlightStatus]` card (`[replace ✅] [replace_key "flight:<CODE>:<DATE>"]`) per flight showing current status/airline/aircraft, chronological `from` and `to` legs (compact terminal/gate and times), last `updated` UTC time, and a native `ProgressBar` while airborne.
+- **Hybrid UX (materialized state + embedded flight map + timeline alerts)**:
+  - Sends one concise in-place updating `[type FlightStatus]` card (`[replace ✅] [replace_key "flight:<CODE>:<DATE>"]`) per flight showing current status/airline/aircraft, an embedded interactive `[type Map]` component (`🛫` origin airport, `🛬` destination airport, rotated `✈️` live aircraft marker, ADS-B flown track polyline, great-circle remaining route arc, and automatic `[tile_publisher]` wiring when co-hosted with `publish-map-service`), a native `ProgressBar` while airborne, chronological `from` and `to` legs, and last `updated` UTC time.
   - Appends `[notify ✅]` timeline alerts only on meaningful changes (gate/terminal assignment or change, delay `>= 10m`, ETA shift `>= 10m`, boarding, takeoff, landing, baggage claim, cancellation).
 - **Commands (plain text or `module_flight_status_v1` chips)**:
   - Plain DM text: `UA123`, `UA123 2026-12-31`, `untrack UA123`, `list`, `refresh`, `quota`, `help`.

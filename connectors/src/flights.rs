@@ -1547,6 +1547,8 @@ pub struct WatchEntry {
     pub created_at_ms: i64,
     pub last_snapshot: Option<FlightSnapshot>,
     pub last_track_point: Option<TrackPoint>,
+    #[serde(default)]
+    pub track_history: Vec<TrackPoint>,
     pub track_count: u64,
     pub last_airlabs_poll_ms: i64,
     pub last_adsb_poll_ms: i64,
@@ -1583,6 +1585,13 @@ impl PersistedFlightsState {
             .unwrap_or_else(|| Self::new(monthly_cap));
         st.airlabs_monthly_cap = monthly_cap;
         st.rollover_month_if_needed();
+        for w in st.watches.values_mut() {
+            if w.track_history.is_empty() {
+                if let Some(ref pt) = w.last_track_point {
+                    w.track_history.push(pt.clone());
+                }
+            }
+        }
         st
     }
 
@@ -1837,7 +1846,19 @@ pub fn build_flight_state_item(flight: &NormalizedFlight, snap: &FlightSnapshot,
     if let Some(v) = snap.progress_pct {
         pairs.push(("progress_pct", Item::Int(v)));
     }
-    if let (Some(lat), Some(lon)) = (snap.lat, snap.lon) {
+    let dep_c = valid_flight_coord(snap.dep_lat, snap.dep_lon)
+        .or_else(|| snap.dep_iata.as_deref().and_then(airport_coords));
+    if let Some((dlat, dlon)) = dep_c {
+        pairs.push(("dep_lat", Item::Float(dlat)));
+        pairs.push(("dep_lon", Item::Float(dlon)));
+    }
+    let arr_c = valid_flight_coord(snap.arr_lat, snap.arr_lon)
+        .or_else(|| snap.arr_iata.as_deref().and_then(airport_coords));
+    if let Some((alat, alon)) = arr_c {
+        pairs.push(("arr_lat", Item::Float(alat)));
+        pairs.push(("arr_lon", Item::Float(alon)));
+    }
+    if let Some((lat, lon)) = valid_flight_coord(snap.lat, snap.lon) {
         pairs.push(("lat", Item::Float(lat)));
         pairs.push(("lon", Item::Float(lon)));
     }
@@ -1945,11 +1966,380 @@ fn format_airborne_telemetry(snap: &FlightSnapshot) -> Option<String> {
     }
 }
 
+fn valid_flight_coord(lat_opt: Option<f64>, lon_opt: Option<f64>) -> Option<(f64, f64)> {
+    let (lat, lon) = (lat_opt?, lon_opt?);
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat.abs() < 1e-6 && lon.abs() < 1e-6)
+    {
+        return None;
+    }
+    Some((lat.clamp(-85.05112878, 85.05112878), lon))
+}
+
+fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
+    if haversine_nm(lat1, lon1, lat2, lon2) < 0.5 {
+        return None;
+    }
+    let phi1 = lat1.to_radians();
+    let phi2 = lat2.to_radians();
+    let dlam = (lon2 - lon1).to_radians();
+    let y = dlam.sin() * phi2.cos();
+    let x = phi1.cos() * phi2.sin() - phi1.sin() * phi2.cos() * dlam.cos();
+    Some((y.atan2(x).to_degrees() + 360.0) % 360.0)
+}
+
+fn great_circle_arc_points(
+    lat1: f64,
+    lon1: f64,
+    lat2: f64,
+    lon2: f64,
+    steps: usize,
+) -> Vec<(f64, f64)> {
+    let n = steps.max(1);
+    let to_xyz = |la: f64, lo: f64| -> (f64, f64, f64) {
+        let lar = la.to_radians();
+        let lor = lo.to_radians();
+        (lar.cos() * lor.cos(), lar.cos() * lor.sin(), lar.sin())
+    };
+    let (x1, y1, z1) = to_xyz(lat1, lon1);
+    let (x2, y2, z2) = to_xyz(lat2, lon2);
+    let dot = (x1 * x2 + y1 * y2 + z1 * z2).clamp(-1.0, 1.0);
+    let omega = dot.acos();
+    if omega < 1e-4 {
+        return vec![(lat1, lon1), (lat2, lon2)];
+    }
+    let sin_omega = omega.sin();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = (i as f64) / (n as f64);
+        let a = ((1.0 - t) * omega).sin() / sin_omega;
+        let b = (t * omega).sin() / sin_omega;
+        let x = a * x1 + b * x2;
+        let y = a * y1 + b * y2;
+        let z = a * z1 + b * z2;
+        let lat = z.atan2((x * x + y * y).sqrt()).to_degrees();
+        let lon = y.atan2(x).to_degrees();
+        out.push((lat.clamp(-85.05112878, 85.05112878), lon));
+    }
+    out
+}
+
+fn split_antimeridian_segments(points: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    for &(lat, lon) in points {
+        if let Some(&(plat, plon)) = cur.last() {
+            let dlon = lon - plon;
+            if dlon.abs() > 180.0 {
+                let ( unwrapped_next, border_exit, border_enter ) = if dlon > 180.0 {
+                    (lon - 360.0, -180.0, 180.0)
+                } else {
+                    (lon + 360.0, 180.0, -180.0)
+                };
+                let denom = unwrapped_next - plon;
+                let frac = if denom.abs() > 1e-9 {
+                    ((border_exit - plon) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let cross_lat = plat + frac * (lat - plat);
+                cur.push((cross_lat, border_exit));
+                if cur.len() >= 2 {
+                    segments.push(cur);
+                }
+                cur = vec![(cross_lat, border_enter), (lat, lon)];
+                continue;
+            }
+        }
+        cur.push((lat, lon));
+    }
+    if cur.len() >= 2 {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn push_dedup_waypoint(pts: &mut Vec<(f64, f64)>, next: (f64, f64), interpolate_long_gap: bool) {
+    if let Some(&prev) = pts.last() {
+        let dist = haversine_nm(prev.0, prev.1, next.0, next.1);
+        if dist < 0.5 {
+            return;
+        }
+        if interpolate_long_gap && dist > 120.0 {
+            let steps = ((dist / 120.0).ceil() as usize).clamp(4, 16);
+            let arc = great_circle_arc_points(prev.0, prev.1, next.0, next.1, steps);
+            for pt in arc.into_iter().skip(1) {
+                pts.push(pt);
+            }
+            return;
+        }
+    }
+    pts.push(next);
+}
+
+fn push_track_history_bounded(history: &mut Vec<TrackPoint>, pt: TrackPoint) {
+    const MAX_CARD_TRACK_POINTS: usize = 128;
+    history.push(pt);
+    if history.len() > MAX_CARD_TRACK_POINTS {
+        // Compact earlier half by keeping every 2nd sample while preserving origin and recent tail
+        let mut compacted = Vec::with_capacity(MAX_CARD_TRACK_POINTS);
+        let split = history.len() / 2;
+        for (idx, p) in history.iter().enumerate() {
+            if idx == 0 || idx >= split || idx % 2 == 0 {
+                compacted.push(p.clone());
+            }
+        }
+        *history = compacted;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flight_map_item(
+    flight: &NormalizedFlight,
+    snap: &FlightSnapshot,
+    track_history: &[TrackPoint],
+    from_line: &str,
+    to_line: &str,
+    description: &str,
+    telemetry_opt: Option<&str>,
+    rem_summary_opt: Option<&str>,
+    is_landed: bool,
+    is_cancelled: bool,
+    is_airborne: bool,
+    tile_publisher: Option<&str>,
+) -> Option<Item> {
+    let dep_coords = valid_flight_coord(snap.dep_lat, snap.dep_lon)
+        .or_else(|| snap.dep_iata.as_deref().and_then(airport_coords));
+    let arr_coords = valid_flight_coord(snap.arr_lat, snap.arr_lon)
+        .or_else(|| snap.arr_iata.as_deref().and_then(airport_coords));
+    let live_coords = valid_flight_coord(snap.lat, snap.lon).or_else(|| {
+        track_history
+            .last()
+            .and_then(|p| valid_flight_coord(Some(p.lat), Some(p.lon)))
+    });
+
+    if dep_coords.is_none()
+        && arr_coords.is_none()
+        && live_coords.is_none()
+        && track_history.is_empty()
+    {
+        return None;
+    }
+
+    let mut markers: Vec<Item> = Vec::new();
+    let fid = flight.flight_id();
+
+    if let Some((dlat, dlon)) = dep_coords {
+        let dep_code = clean_opt(snap.dep_iata.as_deref()).unwrap_or_else(|| "DEP".to_string());
+        let dep_sub = format!("Departure · {from_line}");
+        let dep_md = format!(
+            "# 🛫 {dep_code} · Departure\n\n\
+             **Flight:** `{}` ({})\n\n\
+             **Departure:** {}\n\n\
+             **Coordinates:** `{dlat:.4}, {dlon:.4}`",
+            snap.flight_iata, description, from_line
+        );
+        markers.push(assoc_pairs(vec![
+            ("type", fit!("Location")),
+            ("id", format!("dep:{fid}").fit()),
+            ("lat", Item::Float(dlat)),
+            ("lon", Item::Float(dlon)),
+            ("icon", "🛫".to_string().fit()),
+            ("color", "#6366F1".to_string().fit()),
+            ("title", dep_code.fit()),
+            ("subtitle", dep_sub.fit()),
+            ("summary", dep_md.fit()),
+        ]));
+    }
+
+    if let Some((alat, alon)) = arr_coords {
+        let arr_code = clean_opt(snap.arr_iata.as_deref()).unwrap_or_else(|| "ARR".to_string());
+        let arr_color = if is_landed { "#22C55E" } else { "#F59E0B" };
+        let arr_sub = format!("Arrival · {to_line}");
+        let arr_md = format!(
+            "# 🛬 {arr_code} · Arrival\n\n\
+             **Flight:** `{}` ({})\n\n\
+             **Arrival:** {}\n\n\
+             **Coordinates:** `{alat:.4}, {alon:.4}`",
+            snap.flight_iata, description, to_line
+        );
+        markers.push(assoc_pairs(vec![
+            ("type", fit!("Location")),
+            ("id", format!("arr:{fid}").fit()),
+            ("lat", Item::Float(alat)),
+            ("lon", Item::Float(alon)),
+            ("icon", "🛬".to_string().fit()),
+            ("color", arr_color.to_string().fit()),
+            ("title", arr_code.fit()),
+            ("subtitle", arr_sub.fit()),
+            ("summary", arr_md.fit()),
+        ]));
+    }
+
+    if let Some((ac_lat, ac_lon)) = live_coords {
+        let skip_overlap_landed = is_landed
+            && arr_coords.is_some_and(|(alat, alon)| haversine_nm(ac_lat, ac_lon, alat, alon) < 5.0);
+        if !skip_overlap_landed {
+            let hdg = snap
+                .heading_deg
+                .filter(|h| h.is_finite())
+                .or_else(|| {
+                    track_history
+                        .last()
+                        .and_then(|p| p.heading_deg)
+                        .filter(|h| h.is_finite())
+                })
+                .or_else(|| {
+                    arr_coords.and_then(|(alat, alon)| {
+                        initial_bearing_deg(ac_lat, ac_lon, alat, alon)
+                    })
+                });
+            let ac_sub = match (telemetry_opt, rem_summary_opt) {
+                (Some(t), Some(r)) => format!("{t} · {r}"),
+                (Some(t), None) => t.to_string(),
+                (None, Some(r)) => format!("{} · {r}", snap.status_badge()),
+                (None, None) => snap.status_badge(),
+            };
+            let mut md_lines = vec![
+                format!("# ✈️ {} · {}", snap.flight_iata, snap.route_display()),
+                format!("**Status:** {}", description),
+            ];
+            if let Some(t) = telemetry_opt {
+                md_lines.push(format!("**Telemetry:** `{t}`"));
+            }
+            if let Some(r) = rem_summary_opt {
+                md_lines.push(format!("**Remaining:** {r}"));
+            }
+            md_lines.push(format!("**From:** {from_line}"));
+            md_lines.push(format!("**To:** {to_line}"));
+            md_lines.push(format!("**Coordinates:** `{ac_lat:.4}, {ac_lon:.4}`"));
+            let mut ac_pairs = vec![
+                ("type", fit!("Location")),
+                ("id", format!("ac:{fid}").fit()),
+                ("lat", Item::Float(ac_lat)),
+                ("lon", Item::Float(ac_lon)),
+                ("icon", "✈️".to_string().fit()),
+                (
+                    "color",
+                    (if is_landed { "#22C55E" } else { "#0EA5E9" })
+                        .to_string()
+                        .fit(),
+                ),
+                ("title", snap.flight_iata.clone().fit()),
+                ("subtitle", ac_sub.fit()),
+                ("summary", md_lines.join("\n\n").fit()),
+            ];
+            if let Some(h) = hdg {
+                ac_pairs.push(("heading_deg", Item::Float(h)));
+            }
+            markers.push(assoc_pairs(ac_pairs));
+        }
+    }
+
+    let mut tracks_items: Vec<Item> = Vec::new();
+    let has_departed = is_airborne
+        || is_landed
+        || snap.dep_actual.is_some()
+        || !track_history.is_empty()
+        || live_coords.is_some();
+
+    if has_departed {
+        let mut flown_pts: Vec<(f64, f64)> = Vec::new();
+        if let Some(dc) = dep_coords {
+            flown_pts.push(dc);
+        }
+        for (idx, pt) in track_history.iter().enumerate() {
+            if let Some(c) = valid_flight_coord(Some(pt.lat), Some(pt.lon)) {
+                push_dedup_waypoint(&mut flown_pts, c, idx == 0);
+            }
+        }
+        if let Some(lc) = live_coords {
+            push_dedup_waypoint(&mut flown_pts, lc, track_history.is_empty());
+        }
+        if is_landed {
+            if let Some(ac) = arr_coords {
+                push_dedup_waypoint(&mut flown_pts, ac, true);
+            }
+        }
+        let flown_color = if is_landed { "#22C55E" } else { "#0EA5E9" };
+        for (seg_idx, seg) in split_antimeridian_segments(&flown_pts).into_iter().enumerate() {
+            let pt_items: Vec<Item> = seg
+                .into_iter()
+                .map(|(la, lo)| List::derive_iter(vec![Item::Float(la), Item::Float(lo)]).fit())
+                .collect();
+            tracks_items.push(assoc_pairs(vec![
+                ("id", format!("flown:{fid}:{seg_idx}").fit()),
+                ("color", flown_color.to_string().fit()),
+                ("points", List::derive_iter(pt_items).fit()),
+            ]));
+        }
+    }
+
+    if !is_landed && !is_cancelled {
+        let plan_start = live_coords.or(dep_coords);
+        if let (Some((slat, slon)), Some((alat, alon))) = (plan_start, arr_coords) {
+            let dist = haversine_nm(slat, slon, alat, alon);
+            if dist > 5.0 {
+                let steps = ((dist / 120.0).ceil() as usize).clamp(6, 20);
+                let arc = great_circle_arc_points(slat, slon, alat, alon, steps);
+                for (seg_idx, seg) in split_antimeridian_segments(&arc).into_iter().enumerate() {
+                    let pt_items: Vec<Item> = seg
+                        .into_iter()
+                        .map(|(la, lo)| {
+                            List::derive_iter(vec![Item::Float(la), Item::Float(lo)]).fit()
+                        })
+                        .collect();
+                    tracks_items.push(assoc_pairs(vec![
+                        ("id", format!("route:{fid}:{seg_idx}").fit()),
+                        ("color", "#94A3B8".to_string().fit()),
+                        ("points", List::derive_iter(pt_items).fit()),
+                    ]));
+                }
+            }
+        }
+    }
+
+    if markers.is_empty() && tracks_items.is_empty() {
+        return None;
+    }
+
+    let mut map_pairs = vec![
+        ("type", fit!("Map")),
+        ("id", format!("map:{fid}").fit()),
+        (
+            "title",
+            format!("{} · {}", snap.flight_iata, snap.route_display()).fit(),
+        ),
+        ("items", List::derive_iter(markers).fit()),
+    ];
+    if !tracks_items.is_empty() {
+        map_pairs.push(("tracks", List::derive_iter(tracks_items).fit()));
+    }
+    if let Some(tp) = tile_publisher.map(str::trim).filter(|s| !s.is_empty()) {
+        map_pairs.push(("tile_publisher", tp.to_string().fit()));
+    }
+    Some(assoc_pairs(map_pairs))
+}
+
 pub fn build_flight_card_item(
     flight: &NormalizedFlight,
     snap: &FlightSnapshot,
     track_count: u64,
     notify: bool,
+) -> Item {
+    build_flight_card_item_with_track(flight, snap, &[], track_count, notify, None)
+}
+
+pub fn build_flight_card_item_with_track(
+    flight: &NormalizedFlight,
+    snap: &FlightSnapshot,
+    track_history: &[TrackPoint],
+    track_count: u64,
+    notify: bool,
+    tile_publisher: Option<&str>,
 ) -> Item {
     let title = format!("✈️ {} · {}", snap.flight_iata, snap.route_display());
     let badge = snap.status_badge();
@@ -2009,9 +2399,9 @@ pub fn build_flight_card_item(
         ("notify", notify.fit()),
         ("no_branch?", true.fit()),
         ("title", title.fit()),
-        ("description", description.fit()),
-        ("from", from_line.fit()),
-        ("to", to_line.fit()),
+        ("description", description.clone().fit()),
+        ("from", from_line.clone().fit()),
+        ("to", to_line.clone().fit()),
         ("updated", updated.fit()),
     ];
 
@@ -2029,6 +2419,22 @@ pub fn build_flight_card_item(
         None
     };
     let active_pct = snap.progress_pct.filter(|&p| p > 0 && !is_landed && !is_cancelled);
+    if let Some(map_item) = build_flight_map_item(
+        flight,
+        snap,
+        track_history,
+        &from_line,
+        &to_line,
+        &description,
+        telemetry.as_deref(),
+        rem_summary.as_deref(),
+        is_landed,
+        is_cancelled,
+        is_airborne,
+        tile_publisher,
+    ) {
+        pairs.push(("flight_map", map_item));
+    }
     if let Some(pct) = active_pct {
         let label = telemetry.unwrap_or_else(|| "In Flight".to_string());
         let detail = match rem_summary {
@@ -2072,6 +2478,7 @@ pub struct FlightTrackerConfig {
     pub poll_tick_ms: u64,
     pub mock_snapshots: HashMap<String, VecDeque<FlightSnapshot>>,
     pub disable_network: bool,
+    pub tile_publisher: Option<String>,
 }
 
 fn parse_mock_snapshot(flight_code: &str, item: &Item) -> Option<FlightSnapshot> {
@@ -2217,6 +2624,20 @@ pub fn parse_tracker_config(item: &Item) -> FlightTrackerConfig {
     }
     let disable_network = !mock_snapshots.is_empty()
         || entries.get("offline?").is_some_and(axiom::is_truthy);
+    let tile_publisher = entries
+        .get("tile-publisher")
+        .or_else(|| entries.get("tile_publisher"))
+        .or_else(|| entries.get("map-publisher"))
+        .or_else(|| entries.get("map_publisher"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("SUBVERSE_MAP_PUBLISHER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
     FlightTrackerConfig {
         airlabs_api_key: api_key,
@@ -2226,6 +2647,7 @@ pub fn parse_tracker_config(item: &Item) -> FlightTrackerConfig {
         poll_tick_ms,
         mock_snapshots,
         disable_network,
+        tile_publisher,
     }
 }
 
@@ -2348,6 +2770,7 @@ async fn poll_watch_entry(
         mm.get_mut(&lookup_key).and_then(|q| {
             let mut s = q.pop_front()?;
             s.fetched_at_ms = now_ms;
+            enrich_snapshot_with_route_and_eta(&mut s, None);
             Some(s)
         })
     } else if cfg.disable_network {
@@ -2566,6 +2989,7 @@ async fn poll_watch_entry(
             .filter(|pt| should_emit_track_point(w.last_track_point.as_ref(), pt));
         if let Some(ref pt) = new_track_pt {
             w.last_track_point = Some(pt.clone());
+            push_track_history_bounded(&mut w.track_history, pt.clone());
             w.track_count = w.track_count.saturating_add(1);
         }
         if matches!(
@@ -2583,6 +3007,7 @@ async fn poll_watch_entry(
         w.last_snapshot = Some(next_snap.clone());
 
         let track_count = w.track_count;
+        let track_hist = w.track_history.clone();
         let flight = w.flight.clone();
         let followers: Vec<Item> = w.followers.iter().map(|s| s.clone().fit()).collect();
         let active_flag = w.landed_at_ms.is_none();
@@ -2599,7 +3024,14 @@ async fn poll_watch_entry(
             .as_ref()
             .map(|pt| build_track_location_item(&flight, pt))
             .unwrap_or(Item::Nothing);
-        let card_record = build_flight_card_item(&flight, &next_snap, track_count, is_first_card);
+        let card_record = build_flight_card_item_with_track(
+            &flight,
+            &next_snap,
+            &track_hist,
+            track_count,
+            is_first_card,
+            cfg.tile_publisher.as_deref(),
+        );
 
         assoc_pairs(vec![
             ("kind", "flight_update".to_string().fit()),
@@ -2708,12 +3140,19 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                         card_snap.fetched_at_ms = now_epoch_ms().max(snap.fetched_at_ms);
                         let flight = w.flight.clone();
                         let track_count = w.track_count;
+                        let track_hist = w.track_history.clone();
                         let active_flag = w.landed_at_ms.is_none();
                         let followers: Vec<Item> =
                             w.followers.iter().map(|s| s.clone().fit()).collect();
                         let state_record = build_flight_state_item(&flight, snap, track_count);
-                        let card_record =
-                            build_flight_card_item(&flight, &card_snap, track_count, false);
+                        let card_record = build_flight_card_item_with_track(
+                            &flight,
+                            &card_snap,
+                            &track_hist,
+                            track_count,
+                            false,
+                            cfg.tile_publisher.as_deref(),
+                        );
                         boot_events.push(assoc_pairs(vec![
                             ("kind", "flight_update".to_string().fit()),
                             ("flight_key", flight.key().fit()),
@@ -2904,6 +3343,7 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                                             created_at_ms: now_epoch_ms(),
                                             last_snapshot: None,
                                             last_track_point: None,
+                                            track_history: Vec::new(),
                                             track_count: 0,
                                             last_airlabs_poll_ms: 0,
                                             last_adsb_poll_ms: 0,
@@ -3410,10 +3850,18 @@ mod tests {
         assert_eq!(from_s, "ATL · Term S, Gate B9 · Sched 10:28");
         assert_eq!(to_s, "RDU · T2, Gate C1 · Est 11:52 (Sched 11:59)");
         assert!(from_s.chars().count() <= 48 && to_s.chars().count() <= 48);
+        let pre_map = extract_assoc_entries(entries.get("flight_map").expect("embedded map on pre-dep card"))
+            .expect("Map assoc");
+        assert_eq!(item_as_str(pre_map.get("type").unwrap()).as_deref(), Some("Map"));
+        assert!(matches!(pre_map.get("items"), Some(Item::List(l)) if l.len() == 2));
+        assert!(matches!(pre_map.get("tracks"), Some(Item::List(l)) if !l.is_empty()));
 
-        // Airborne card should include native ProgressBar widget with remaining time + miles
+        // Airborne card should include native ProgressBar widget + live aircraft Map marker & track
         let mut airborne = pre_dep.clone();
         airborne.status = "en-route".to_string();
+        airborne.lat = Some(34.75);
+        airborne.lon = Some(-81.60);
+        airborne.heading_deg = Some(62.0);
         airborne.progress_pct = Some(62);
         airborne.remaining_nm = Some(130);
         airborne.eta_remaining_mins = Some(28);
@@ -3423,6 +3871,10 @@ mod tests {
         airborne.ground_speed_kt = Some(450);
         let air_card = build_flight_card_item(&nf, &airborne, 12, false);
         let air_entries = extract_assoc_entries(&air_card).expect("airborne card assoc");
+        let air_map = extract_assoc_entries(air_entries.get("flight_map").expect("embedded map on airborne card"))
+            .expect("airborne Map assoc");
+        assert!(matches!(air_map.get("items"), Some(Item::List(l)) if l.len() == 3));
+        assert!(matches!(air_map.get("tracks"), Some(Item::List(l)) if l.len() >= 2));
         let bar_entries = extract_assoc_entries(air_entries.get("progress").unwrap()).expect("ProgressBar assoc");
         assert_eq!(item_as_str(bar_entries.get("type").unwrap()).as_deref(), Some("ProgressBar"));
         assert_eq!(item_as_str(bar_entries.get("label").unwrap()).as_deref(), Some("FL330 · 450 kt"));

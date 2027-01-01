@@ -5,6 +5,7 @@ import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -222,11 +223,19 @@ fun MapCardView(
     var selectedMarkerId by remember(map.mapId) { mutableStateOf<String?>(null) }
     var isFullscreen by remember(map.mapId) { mutableStateOf(false) }
     var inlineDocNodeIdx by remember(map.mapId) { mutableStateOf<Int?>(null) }
+    var userMovedCamera by remember(map.mapId) { mutableStateOf(false) }
 
-    // Re-center if markers change dynamically from empty -> non-empty (e.g. pinning into World Map)
+    // Track live updates (e.g. moving FlightStatus aircraft or pinning into World Map)
+    // automatically until the user manually pans or zooms; tapping `⊡` Fit re-enables auto-follow.
     var prevMarkerCount by remember(map.mapId) { mutableIntStateOf(map.markers.size) }
-    LaunchedEffect(map.markers.size, map.tracks.size) {
-        if (prevMarkerCount == 0 && map.markers.isNotEmpty()) {
+    LaunchedEffect(
+        map.initialCenterLat,
+        map.initialCenterLon,
+        map.initialZoom,
+        map.markers.size,
+        map.tracks.size
+    ) {
+        if (!userMovedCamera || (prevMarkerCount == 0 && map.markers.isNotEmpty())) {
             centerLat = map.initialCenterLat
             centerLon = map.initialCenterLon
             zoom = map.initialZoom.coerceIn(MIN_MAP_ZOOM, MAX_MAP_ZOOM)
@@ -246,77 +255,107 @@ fun MapCardView(
         }
     }
 
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(
-            1.dp,
-            if (node.onStack) accentColor else MaterialTheme.colorScheme.outlineVariant
-        ),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Card Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(text = "🗺️", fontSize = 18.sp)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = map.title.ifBlank { "Map" },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val placeSummary = buildString {
-                            if (map.markers.isNotEmpty()) {
-                                append("${map.markers.size} ${if (map.markers.size == 1) "place" else "places"}")
-                            }
-                            if (map.tracks.isNotEmpty()) {
-                                if (isNotEmpty()) append(" · ")
-                                append("${map.tracks.size} ${if (map.tracks.size == 1) "track" else "tracks"}")
-                            }
-                            if (isEmpty()) {
-                                append("z${zoom.roundToInt()}")
-                            } else {
-                                append(" · z${zoom.roundToInt()}")
-                            }
-                        }
-                        Text(
-                            text = placeSummary,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+    val handleCameraUpdate: (Double, Double, Double, Boolean) -> Unit =
+        { nLat, nLon, nZoom, isManual ->
+            centerLat = nLat
+            centerLon = nLon
+            zoom = nZoom
+            userMovedCamera = isManual
+        }
 
-                DisableSelection {
+    if (!showActions) {
+        // Embedded inside a parent card (e.g. materialized FlightStatus card):
+        // render the rounded interactive viewport directly without nested card chrome or duplicate title.
+        InteractiveMapViewport(
+            tree = tree,
+            map = map,
+            centerLat = centerLat,
+            centerLon = centerLon,
+            zoom = zoom,
+            selectedMarkerId = selectedMarkerId,
+            isFullscreen = false,
+            callbacks = callbacks,
+            onUpdateCamera = handleCameraUpdate,
+            onSelectMarker = { mid -> selectedMarkerId = mid },
+            onToggleFullscreen = { isFullscreen = true },
+            onOpenInlineDoc = { docIdx -> inlineDocNodeIdx = docIdx },
+            modifier = modifier
+                .fillMaxWidth()
+                .height(230.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+        )
+    } else {
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(
+                1.dp,
+                if (node.onStack) accentColor else MaterialTheme.colorScheme.outlineVariant
+            ),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Card Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        OutlinedButton(
-                            onClick = { isFullscreen = true },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
+                        Text(text = "🗺️", fontSize = 18.sp)
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "⛶ Expand",
-                                style = MaterialTheme.typography.labelSmall
+                                text = map.title.ifBlank { "Map" },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val placeSummary = buildString {
+                                if (map.markers.isNotEmpty()) {
+                                    append("${map.markers.size} ${if (map.markers.size == 1) "place" else "places"}")
+                                }
+                                if (map.tracks.isNotEmpty()) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("${map.tracks.size} ${if (map.tracks.size == 1) "track" else "tracks"}")
+                                }
+                                if (isEmpty()) {
+                                    append("z${zoom.roundToInt()}")
+                                } else {
+                                    append(" · z${zoom.roundToInt()}")
+                                }
+                            }
+                            Text(
+                                text = placeSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (showActions) {
+                    }
+
+                    DisableSelection {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { isFullscreen = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "⛶ Expand",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                             node.itemHandle?.let { handle ->
                                 PlusStackButton(
                                     onStack = node.onStack,
@@ -327,31 +366,27 @@ fun MapCardView(
                         }
                     }
                 }
-            }
 
-            // Interactive inline viewport
-            InteractiveMapViewport(
-                tree = tree,
-                map = map,
-                centerLat = centerLat,
-                centerLon = centerLon,
-                zoom = zoom,
-                selectedMarkerId = selectedMarkerId,
-                isFullscreen = false,
-                callbacks = callbacks,
-                onUpdateCamera = { nLat, nLon, nZoom ->
-                    centerLat = nLat
-                    centerLon = nLon
-                    zoom = nZoom
-                },
-                onSelectMarker = { mid -> selectedMarkerId = mid },
-                onToggleFullscreen = { isFullscreen = true },
-                onOpenInlineDoc = { docIdx -> inlineDocNodeIdx = docIdx },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(300.dp)
-                    .clip(RoundedCornerShape(12.dp))
-            )
+                // Interactive inline viewport
+                InteractiveMapViewport(
+                    tree = tree,
+                    map = map,
+                    centerLat = centerLat,
+                    centerLon = centerLon,
+                    zoom = zoom,
+                    selectedMarkerId = selectedMarkerId,
+                    isFullscreen = false,
+                    callbacks = callbacks,
+                    onUpdateCamera = handleCameraUpdate,
+                    onSelectMarker = { mid -> selectedMarkerId = mid },
+                    onToggleFullscreen = { isFullscreen = true },
+                    onOpenInlineDoc = { docIdx -> inlineDocNodeIdx = docIdx },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+            }
         }
     }
 
@@ -376,11 +411,7 @@ fun MapCardView(
                     selectedMarkerId = selectedMarkerId,
                     isFullscreen = true,
                     callbacks = callbacks,
-                    onUpdateCamera = { nLat, nLon, nZoom ->
-                        centerLat = nLat
-                        centerLon = nLon
-                        zoom = nZoom
-                    },
+                    onUpdateCamera = handleCameraUpdate,
                     onSelectMarker = { mid -> selectedMarkerId = mid },
                     onToggleFullscreen = { isFullscreen = false },
                     onOpenInlineDoc = { docIdx -> inlineDocNodeIdx = docIdx },
@@ -430,7 +461,7 @@ private fun InteractiveMapViewport(
     selectedMarkerId: String?,
     isFullscreen: Boolean,
     callbacks: UiRenderCallbacks,
-    onUpdateCamera: (Double, Double, Double) -> Unit,
+    onUpdateCamera: (Double, Double, Double, Boolean) -> Unit,
     onSelectMarker: (String?) -> Unit,
     onToggleFullscreen: () -> Unit,
     onOpenInlineDoc: (Int) -> Unit,
@@ -554,7 +585,7 @@ private fun InteractiveMapViewport(
                             val ncx = nax - (tapOffset.x.toDouble() - w * 0.5)
                             val ncy = nay - (tapOffset.y.toDouble() - h * 0.5)
                             val (nLat, nLon) = worldPxToLatLon(ncx, ncy, newZ)
-                            onUpdateCamera(nLat, nLon, newZ)
+                            onUpdateCamera(nLat, nLon, newZ, true)
                         }
                     )
                 }
@@ -580,12 +611,12 @@ private fun InteractiveMapViewport(
                             val ncx = nax - (fx + pan.x.toDouble() - w * 0.5)
                             val ncy = nay - (fy + pan.y.toDouble() - h * 0.5)
                             val (nLat, nLon) = worldPxToLatLon(ncx, ncy, newZ)
-                            onUpdateCamera(nLat, nLon, newZ)
+                            onUpdateCamera(nLat, nLon, newZ, true)
                         } else if (pan.x != 0f || pan.y != 0f) {
                             val ncx = cx - pan.x.toDouble()
                             val ncy = cy - pan.y.toDouble()
                             val (nLat, nLon) = worldPxToLatLon(ncx, ncy, oldZ)
-                            onUpdateCamera(nLat, nLon, oldZ)
+                            onUpdateCamera(nLat, nLon, oldZ, true)
                         }
                     }
                 }
@@ -808,11 +839,11 @@ private fun InteractiveMapViewport(
             ) {
                 MapControlPillButton(label = "+") {
                     val nz = (floor(zoom) + 1.0).coerceIn(MIN_MAP_ZOOM, MAX_MAP_ZOOM)
-                    onUpdateCamera(centerLat, centerLon, nz)
+                    onUpdateCamera(centerLat, centerLon, nz, true)
                 }
                 MapControlPillButton(label = "−") {
                     val nz = (ceil(zoom) - 1.0).coerceIn(MIN_MAP_ZOOM, MAX_MAP_ZOOM)
-                    onUpdateCamera(centerLat, centerLon, nz)
+                    onUpdateCamera(centerLat, centerLon, nz, true)
                 }
                 if (map.markers.isNotEmpty() || map.tracks.isNotEmpty()) {
                     MapControlPillButton(label = "⊡") {
@@ -821,7 +852,7 @@ private fun InteractiveMapViewport(
                             viewportSize.width.toFloat(),
                             viewportSize.height.toFloat()
                         )
-                        onUpdateCamera(fLat, fLon, fZ.coerceIn(MIN_MAP_ZOOM, MAX_MAP_ZOOM))
+                        onUpdateCamera(fLat, fLon, fZ.coerceIn(MIN_MAP_ZOOM, MAX_MAP_ZOOM), false)
                     }
                 }
                 MapControlPillButton(label = if (isFullscreen) "✕" else "⛶") {
@@ -859,7 +890,7 @@ private fun InteractiveMapViewport(
                 callbacks = callbacks,
                 onDismiss = { onSelectMarker(null) },
                 onCenterHere = {
-                    onUpdateCamera(selectedMarker.lat, selectedMarker.lon, max(zoom, 14.0))
+                    onUpdateCamera(selectedMarker.lat, selectedMarker.lon, max(zoom, 14.0), true)
                 },
                 onOpenInlineDoc = onOpenInlineDoc,
                 modifier = Modifier
