@@ -53,6 +53,7 @@
 | `vcard.rs` | vCard (`.vcf`) parser/exporter, structured `NativeContactRecord` → typed snapshot assoc, & persona-scoped DB resolver |
 | `ical.rs` | RFC 5545 iCalendar (`.ics`) parser/exporter, structured `NativeCalendarEventRecord` → typed snapshot assoc, & persona-scoped DB resolver |
 | `os_pim.rs` | Lazy `OsPimHub` (`node [os contacts/calendar/status/add-native]`), micro-batched `view:os_*` sink pipes, & native app presentation |
+| `timezone.rs` | Cross-platform system local time zone detection (`chrono` + `iana-time-zone` + Android `localtime_r` fallback), local timestamp formatting (`format_epoch_ms`), & `node [os timezone]` metadata |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
 | `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, `map-card`, query builders, pure transforms), `subverse_repl.kcats` (`weave-control`, `weave-scope`, `weave-focus`, `link-identity`, `unlink-identity`, `resolve-identity`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |

@@ -15396,3 +15396,219 @@ END:VCARD\r\n";
         drop(node);
         let _ = std::fs::remove_file(&db_path);
     }
+
+    #[test]
+    fn local_timezone_formatting_and_node_os_timezone_pipe() {
+        use chrono::{DateTime, FixedOffset, Utc};
+
+        // 1. Offset string formatting across negative, zero, and half-hour offsets.
+        assert_eq!(timezone::format_utc_offset(-18_000), "-05:00");
+        assert_eq!(timezone::format_utc_offset(0), "+00:00");
+        assert_eq!(timezone::format_utc_offset(19_800), "+05:30");
+        assert_eq!(timezone::format_utc_offset(-12_600), "-03:30");
+
+        // 2. Local date rollover vs UTC:
+        //    2027-01-02T01:30:00Z is 2027-01-01 20:30 in UTC-05:00 (same local day as 2027-01-01 10:00-05:00)
+        //    and 2027-01-02 10:30 in UTC+09:00 (different local day from 2027-01-01 23:00+09:00).
+        let utc_instant = DateTime::<Utc>::from_timestamp(1798853400, 0).unwrap(); // 2027-01-02T01:30:00Z
+        assert_eq!(utc_instant.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "2027-01-02T01:30:00Z");
+
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let now_est = DateTime::<Utc>::from_timestamp(1798815600, 0)
+            .unwrap()
+            .with_timezone(&est); // 2027-01-01 10:00:00-05:00
+        assert_eq!(
+            timezone::format_local_dt(utc_instant.with_timezone(&est), now_est),
+            "20:30"
+        );
+
+        let jst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let now_jst = DateTime::<Utc>::from_timestamp(1798812000, 0)
+            .unwrap()
+            .with_timezone(&jst); // 2027-01-01 23:00:00+09:00
+        assert_eq!(
+            timezone::format_local_dt(utc_instant.with_timezone(&jst), now_jst),
+            "2027-01-02 10:30"
+        );
+
+        // 3. `mapper::format_epoch_ms` & `CalendarEvent` / `UiKind::Timestamp` use system local time.
+        let sample_ms = 1_704_114_000_000i64; // 2024-01-01T13:00:00Z
+        let expected_full = timezone::format_epoch_ms_full(sample_ms);
+        assert_eq!(mapper::format_epoch_ms(sample_ms), expected_full);
+        assert_eq!(mapper::format_epoch_ms(0), "");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_tz_mapper_{nanos}.db"));
+        let mut handles = HashMap::new();
+        let mut next_seq = 1u64;
+        let handoffs = HashMap::new();
+        let author_names = HashMap::new();
+        let known_contacts = HashSet::new();
+        let intro_statuses = HashMap::new();
+        let rel_counts = HashMap::new();
+
+        let cal_item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("CalendarEvent")),
+            (fit!("id"), fit!("ev_tz_1")),
+            (fit!("title"), fit!("Standup")),
+            (fit!("is_all_day"), false.fit()),
+            (fit!("start_epoch_ms"), Item::Int(sample_ms)),
+            (fit!("start_time"), "2024-01-01T13:00:00Z".to_string().fit()),
+        ])
+        .fit();
+        let cal_tree = {
+            let mut builder = mapper::ArenaBuilder {
+                db_path: &db_path,
+                nodes: Vec::new(),
+                handle_registry: &mut handles,
+                slot_drills: None,
+                next_handle_seq: &mut next_seq,
+                stack_items: &[],
+                handoff_labels: &handoffs,
+                local_identities: &[],
+                author_names: &author_names,
+                identity_resolver: None,
+                known_contact_addrs: &known_contacts,
+                intro_statuses: &intro_statuses,
+                relation_counts: &rel_counts,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: None,
+                known_items: None,
+                handle_prefix: None,
+                summary_only_docs: false,
+            };
+            builder.build_tree(&cal_item, true)
+        };
+        match &cal_tree.nodes[cal_tree.root as usize].kind {
+            UiKind::AssociationCard { fields, .. } => {
+                let start_field = fields
+                    .iter()
+                    .find(|f| f.key == "start_time")
+                    .expect("start_time field on CalendarEvent card");
+                match &cal_tree.nodes[start_field.value_node as usize].kind {
+                    UiKind::Timestamp { epoch_ms, display } => {
+                        assert_eq!(*epoch_ms, sample_ms);
+                        assert_eq!(display, &expected_full);
+                    }
+                    other => panic!("expected UiKind::Timestamp for start_time, got {other:?}"),
+                }
+            }
+            other => panic!("expected AssociationCard for CalendarEvent, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&db_path);
+
+        // 4. `node [os timezone]` works in both full REPL `node` and sandboxed `weave_node`.
+        let tmp = std::env::temp_dir().join(format!("subverse_os_tz_test_{nanos}"));
+        let _ = std::fs::create_dir_all(&tmp);
+        let node_db = tmp.join("node.db");
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            node_db.to_string_lossy().to_string(),
+            "Timezone Tester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let tz_now_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [os timezone] 🔍 🔳 ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(tz_now_res.ok, "node [os timezone] failed: {:?}", tz_now_res.error_message);
+        let tz_now_item = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .expect("timezone assoc on stack");
+        let tz_entries = extract_assoc_entries(&tz_now_item).expect("TimeZone assoc");
+        let expected_now = timezone::system_timezone_info(None);
+        assert_eq!(
+            tz_entries.get("type").and_then(item_as_str).as_deref(),
+            Some("TimeZone")
+        );
+        assert_eq!(
+            tz_entries.get("name").and_then(item_as_str).as_deref(),
+            Some(expected_now.name.as_str())
+        );
+        assert_eq!(
+            tz_entries.get("offset").and_then(item_as_str).as_deref(),
+            Some(expected_now.offset.as_str())
+        );
+        assert_eq!(
+            tz_entries.get("offset_seconds").and_then(mapper::item_as_i64),
+            Some(expected_now.offset_seconds)
+        );
+        assert_eq!(
+            tz_entries.get("offset_minutes").and_then(mapper::item_as_i64),
+            Some(expected_now.offset_minutes)
+        );
+        assert!(tz_entries
+            .get("local_iso")
+            .and_then(item_as_str)
+            .is_some_and(|s| s.ends_with(&expected_now.offset)));
+        node.drop_slot(0);
+
+        // Querying with an explicit epoch_ms also returns `epoch_ms` and `display` in local time.
+        let tz_at_res = node.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"node [os timezone] 🔍 {sample_ms} ask 📤 •🗑️"#),
+        );
+        assert!(tz_at_res.ok, "node [os timezone] at epoch_ms failed: {:?}", tz_at_res.error_message);
+        let tz_at_item = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .expect("timezone at epoch_ms assoc");
+        let tz_at_entries = extract_assoc_entries(&tz_at_item).expect("TimeZone at epoch_ms assoc");
+        let expected_at = timezone::system_timezone_info(Some(sample_ms));
+        assert_eq!(
+            tz_at_entries.get("epoch_ms").and_then(mapper::item_as_i64),
+            Some(sample_ms)
+        );
+        assert_eq!(
+            tz_at_entries.get("display").and_then(item_as_str).as_deref(),
+            Some(expected_at.display.as_str())
+        );
+        assert_eq!(
+            tz_at_entries.get("offset_seconds").and_then(mapper::item_as_i64),
+            Some(expected_at.offset_seconds)
+        );
+        node.drop_slot(0);
+
+        // Sandboxed `weave_node` exposes `os/timezone` (read-only) but NOT `os/open`.
+        let weave_node_cap = node
+            .inner
+            .lock()
+            .unwrap()
+            .weave_node_cap_assoc
+            .clone()
+            .expect("weave_node_cap_assoc initialized");
+        let wn_entries = extract_assoc_entries(&weave_node_cap).expect("weave_node assoc");
+        let wn_os = extract_assoc_entries(wn_entries.get("os").expect("weave_node [os]"))
+            .expect("weave_node [os] assoc");
+        assert!(wn_os.contains_key("timezone"));
+        assert!(!wn_os.contains_key("open"));
+        assert!(!wn_os.contains_key("contacts"));
+
+        drop(node);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }

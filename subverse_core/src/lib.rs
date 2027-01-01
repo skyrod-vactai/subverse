@@ -5,6 +5,7 @@ pub mod mapper;
 pub mod maps;
 pub mod markdown_doc;
 pub mod seed;
+pub mod timezone;
 pub mod ui_model;
 pub mod vcard;
 pub mod visual_hash;

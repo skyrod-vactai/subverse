@@ -6904,6 +6904,7 @@ version = "0.1.0"
 dependencies = [
  "base64ct",
  "cache",
+ "chrono",
  "flacenc",
  "flume",
  "getrandom 0.2.17",
@@ -6911,6 +6912,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "iana-time-zone",
  "kcats",
  "libc",
  "once_cell",

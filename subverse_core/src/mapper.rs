@@ -11,42 +11,11 @@ use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
-}
-
-/// Formats a UTC `epoch_ms` timestamp as `"HH:MM"` when on today's UTC date or `"YYYY-MM-DD HH:MM"` otherwise.
+/// Formats a UTC `epoch_ms` timestamp in the system's local time zone as `"HH:MM"` when on
+/// today's local date, or `"YYYY-MM-DD HH:MM"` otherwise.
 pub fn format_epoch_ms(ms: i64) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86400);
-    let day_secs = secs.rem_euclid(86400);
-    let hour = day_secs / 3600;
-    let min = (day_secs % 3600) / 60;
-    let today_days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() as i64).div_euclid(86400))
-        .unwrap_or(days);
-    if days == today_days {
-        format!("{hour:02}:{min:02}")
-    } else {
-        let (y, m, d) = civil_from_days(days);
-        format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
-    }
+    crate::timezone::format_epoch_ms(ms)
 }
 
 fn read_stream_items_at_db(db_path: &Path, stream_id: &str) -> Vec<Item> {
@@ -2245,7 +2214,15 @@ impl<'a> ArenaBuilder<'a> {
                 let disp = entries
                     .get("display")
                     .and_then(item_as_str)
-                    .unwrap_or_else(|| format!("{ms}"));
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let formatted = format_epoch_ms(ms);
+                        if formatted.is_empty() {
+                            format!("{ms}")
+                        } else {
+                            formatted
+                        }
+                    });
                 return self.alloc(
                     UiKind::Timestamp {
                         epoch_ms: ms,
@@ -3254,11 +3231,51 @@ impl<'a> ArenaBuilder<'a> {
         let mut metric_node: Option<u32> = None;
         let mut fields: Vec<UiField> = Vec::new();
 
+        let is_calendar_event = type_tag == "calendarevent";
+        let is_all_day_event = is_calendar_event
+            && entries
+                .get("is_all_day")
+                .or_else(|| entries.get("all_day"))
+                .is_some_and(item_as_bool);
+
         for (k, v) in entries.iter() {
             if is_skipped_assoc_meta_key(k.as_str())
                 || (has_card_header && matches!(k.as_str(), "description" | "note"))
             {
                 continue;
+            }
+            if is_calendar_event && !is_all_day_event && matches!(k.as_str(), "start_time" | "end_time") {
+                let epoch_key = if k == "start_time" {
+                    "start_epoch_ms"
+                } else {
+                    "end_epoch_ms"
+                };
+                let epoch_opt = entries
+                    .get(epoch_key)
+                    .and_then(item_as_i64)
+                    .filter(|&ms| ms > 0)
+                    .or_else(|| {
+                        item_as_str(v)
+                            .and_then(|s| crate::ical::parse_datetime_to_epoch_ms(&s))
+                            .and_then(|(ms, all_day)| (!all_day && ms > 0).then_some(ms))
+                    });
+                if let Some(ms) = epoch_opt {
+                    let disp = crate::timezone::format_epoch_ms_full(ms);
+                    if !disp.is_empty() {
+                        let ts_id = self.alloc(
+                            UiKind::Timestamp {
+                                epoch_ms: ms,
+                                display: disp,
+                            },
+                            None,
+                        );
+                        fields.push(UiField {
+                            key: k.clone(),
+                            value_node: ts_id,
+                        });
+                        continue;
+                    }
+                }
             }
             if has_card_header && k == "price" && metric_node.is_none() {
                 if let Some(n) = item_as_i64(v) {

@@ -471,12 +471,14 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let os_status = spawn_single_pipe(&weak, &mut aborts, "os/status", handle_os_status);
     let os_add_native =
         spawn_single_pipe(&weak, &mut aborts, "os/add-native", handle_os_add_native);
+    let os_timezone = spawn_single_pipe(&weak, &mut aborts, "os/timezone", handle_os_timezone);
     let os_assoc = assoc_from_pairs(vec![
         ("open", os_open),
         ("contacts", os_contacts),
         ("calendar", os_calendar),
         ("status", os_status),
         ("add-native", os_add_native),
+        ("timezone", os_timezone.clone()),
     ]);
 
     // --- backup ---
@@ -508,9 +510,14 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("backup", backup_assoc),
     ]);
 
-    // Read-only attenuated `node` for sandboxed weaves: only `peer` + `personas/trust-scope`.
+    // Read-only attenuated `node` for sandboxed weaves: only `peer`, `personas/trust-scope`, + `os/timezone`.
     let weave_personas = assoc_from_pairs(vec![("trust-scope", personas_trust_scope)]);
-    let weave_node = assoc_from_pairs(vec![("peer", peer_assoc), ("personas", weave_personas)]);
+    let weave_os = assoc_from_pairs(vec![("timezone", os_timezone)]);
+    let weave_node = assoc_from_pairs(vec![
+        ("peer", peer_assoc),
+        ("personas", weave_personas),
+        ("os", weave_os),
+    ]);
 
     (full_node, weave_node, aborts)
 }
@@ -3460,6 +3467,35 @@ async fn handle_os_add_native(node: Arc<SubverseNode>, target: Item) -> Result<I
         ("ok", true.fit()),
         ("domain", domain.fit()),
     ]))
+}
+
+async fn handle_os_timezone(_node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let explicit_epoch_ms = match &arg {
+        Item::Nothing => None,
+        Item::List(l) if l.is_empty() => None,
+        _ => mapper::item_as_i64(&arg).or_else(|| {
+            extract_assoc_entries(&arg).and_then(|e| {
+                e.get("epoch_ms")
+                    .or_else(|| e.get("timestamp"))
+                    .or_else(|| e.get("sent_at"))
+                    .and_then(mapper::item_as_i64)
+            })
+        }),
+    };
+    let info = crate::timezone::system_timezone_info(explicit_epoch_ms);
+    let mut pairs = vec![
+        ("type", fit!("TimeZone")),
+        ("name", info.name.fit()),
+        ("offset", info.offset.fit()),
+        ("offset_seconds", Item::Int(info.offset_seconds)),
+        ("offset_minutes", Item::Int(info.offset_minutes)),
+        ("local_iso", info.local_iso.fit()),
+    ];
+    if explicit_epoch_ms.is_some() {
+        pairs.push(("epoch_ms", Item::Int(info.epoch_ms)));
+        pairs.push(("display", info.display.fit()));
+    }
+    Ok(assoc_from_pairs(pairs))
 }
 
 // ---------------------------------------------------------------------------

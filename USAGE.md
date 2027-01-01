@@ -712,7 +712,8 @@ All external Subverse runtime state (streams, weaves, personas, contacts/follow,
     - `node [gc interval] 🔍`: swap pipe on periodic background GC interval in seconds (default `3600`; `[0]` or `[🔳]` pauses background sweeps).
     - `node [gc space-pct] 🔍`: swap pipe on optional target disk-space budget percentage (`🔳` default = constant threshold; setting e.g. `[5]` smoothly lowers `effective_threshold` toward `1.0` as `db_bytes` approaches 5% of volume capacity).
   - `node [backup offer|accept|status|health|sync] 🔍`
-  - `node [os open] 🔍` *(TODO: migrate OS/platform pipes such as external file open and power/battery status into base `kcats`)*
+  - `node [os open|contacts|calendar|status|add-native|timezone] 🔍` *(TODO: migrate OS/platform pipes such as external file open, power/battery status, and timezone into base `kcats`)*
+    - `node [os timezone] 🔍 🔳 ask 📤 •🗑️`: returns the system's current local `TimeZone` association (`name`, `offset`, `offset_seconds`, `offset_minutes`, `local_iso`). Pass an integer `epoch_ms` (e.g. `node [os timezone] 🔍 1704114000000 ask 📤 •🗑️`) to evaluate the DST-accurate local offset, `local_iso`, and compact `display` at that instant. Also available read-only inside sandboxed weaves.
 - **`ask`** `( pipe payload -- reply-pipe )`: pure `kcats` helper that sends `[[arg payload] [reply tx]]` into `pipe` and returns the `rx` promise/stream pipe.
   - Single-value actions send 1 item then close (`📤 •🗑️`).
   - Collection actions (`weaves/list`, `weaves/items`, `weaves/batteries`, `weaves/jobs/list`, `personas/list`) stream items then close so you can compose with `liberator`, `keep`, `each`, `collect`, or `pump`.
@@ -1035,10 +1036,11 @@ Cross-domain join between calendar attendees and imported contacts (using shared
 graph-query
 ```
 
-Inspect OS pipe status or open a native Add Contact / Add Event sheet from the REPL:
+Inspect OS pipe status, query the system time zone, or open a native Add Contact / Add Event sheet from the REPL:
 
 ```kcats
 node [os status] 🔍 🔳 ask 📤 •🗑️
+node [os timezone] 🔍 🔳 ask 📤 •🗑️
 node [os contacts] 🔍 🔳 ask 📤 •🗑️
 node [os add-native] 🔍 <person-or-event> ask 📤 •🗑️
 ```
