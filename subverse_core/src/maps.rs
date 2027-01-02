@@ -268,15 +268,60 @@ fn extract_valid_publisher_digest(val: &Item) -> Option<String> {
     }
 }
 
-fn extract_pub_root_from_world_map_program(prog_str: &str) -> Option<String> {
-    for marker in ["[pub-root [\"", "[tile_publisher \"", "[tile-publisher \""] {
-        if let Some(idx) = prog_str.find(marker) {
-            let after = &prog_str[idx + marker.len()..];
+fn extract_pub_root_from_raw_props(raw: &str) -> Option<String> {
+    for marker in [
+        "\"tile_publisher\":\"",
+        "\"tile-publisher\":\"",
+        "[pub-root [\"",
+        "[tile_publisher \"",
+        "[tile-publisher \"",
+    ] {
+        let mut search = raw;
+        while let Some(idx) = search.find(marker) {
+            let after = &search[idx + marker.len()..];
             if let Some(end_q) = after.find('"') {
                 let cand = after[..end_q].trim();
                 if !cand.is_empty() && decode_digest_32(cand).is_ok() {
                     return Some(cand.to_string());
                 }
+                search = &after[end_q + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn extract_tile_publisher_from_item_rec(item: &Item, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(entries) = extract_assoc_entries(item) {
+        if let Some(pub_r) = entries
+            .get("tile_publisher")
+            .or_else(|| entries.get("tile-publisher"))
+            .and_then(extract_valid_publisher_digest)
+        {
+            return Some(pub_r);
+        }
+        if let Some(prog_item) = entries.get("program") {
+            let emitted = prog_item.emit();
+            if let Some(pub_r) = extract_pub_root_from_raw_props(&emitted) {
+                return Some(pub_r);
+            }
+        }
+        for key in ["content", "flight_map", "map", "value", "payload"] {
+            if let Some(sub) = entries.get(key) {
+                if let Some(pub_r) = extract_tile_publisher_from_item_rec(sub, depth + 1) {
+                    return Some(pub_r);
+                }
+            }
+        }
+    } else if let Item::List(list) = item {
+        for elem in list.iter().take(16) {
+            if let Some(pub_r) = extract_tile_publisher_from_item_rec(elem, depth + 1) {
+                return Some(pub_r);
             }
         }
     }
@@ -284,9 +329,10 @@ fn extract_pub_root_from_world_map_program(prog_str: &str) -> Option<String> {
 }
 
 /// Discovers the active `🗺️ Map Tiles` publisher root address and `maps:root` stream ID from
-/// environment override or SQLite (`Map` cards, `weave_world_map`, `MapTile`/`MapSubstream`
-/// replicas, or followed `"Map Tiles"` `SubverseIdentity` profiles) so `share-location` and
-/// `location map-card` load QuadKey tiles even before `World Map` is opened or after 2-day GC.
+/// environment override or SQLite (`Message`/`Map`/`Weave` properties carrying `tile_publisher`,
+/// `weave_world_map`, `MapTile`/`MapSubstream` replicas, or followed `"Map Tiles"` profiles) so
+/// `share-location` and `location map-card` load QuadKey tiles even before `World Map` is opened
+/// or after 2-day GC.
 pub(crate) fn resolve_default_map_tile_source_from_store(
     store: &graph_store::GraphStore,
 ) -> (Option<String>, Option<String>) {
@@ -306,23 +352,22 @@ pub(crate) fn resolve_default_map_tile_source_from_store(
 
     let conn = store.connection();
 
-    // 1. Most recent `[type Map]` node carrying an explicit `tile_publisher` (e.g. `World Map` or `FlightStatus`).
+    // 1. Any node (`Message` wrapping a `FlightStatus` map, custom `Weave`, standalone `Map`, etc.)
+    //    carrying an explicit `tile_publisher` / `tile-publisher` / `pub-root` in `properties`.
     if let Ok(mut stmt) = conn.prepare(
         "SELECT properties FROM current_nodes
-         WHERE type = 'Map'
-           AND (properties LIKE '%tile_publisher%' OR properties LIKE '%tile-publisher%')
-         ORDER BY _row_id DESC LIMIT 16",
+         WHERE properties LIKE '%tile_publisher%'
+            OR properties LIKE '%tile-publisher%'
+            OR properties LIKE '%pub-root%'
+         ORDER BY _row_id DESC LIMIT 24",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for props in rows.flatten() {
-                if let Some(entries) =
-                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it))
-                {
-                    if let Some(pub_r) = entries
-                        .get("tile_publisher")
-                        .or_else(|| entries.get("tile-publisher"))
-                        .and_then(extract_valid_publisher_digest)
-                    {
+                if let Some(pub_r) = extract_pub_root_from_raw_props(&props) {
+                    return finalize(pub_r);
+                }
+                if let Some(it) = mapper::item_from_properties_json(&props) {
+                    if let Some(pub_r) = extract_tile_publisher_from_item_rec(&it, 0) {
                         return finalize(pub_r);
                     }
                 }
@@ -331,7 +376,7 @@ pub(crate) fn resolve_default_map_tile_source_from_store(
     }
 
     // 2. Child `Stream` input cap on `weave_world_map` (`root-id` / `script-hash` or `stream_info`),
-    //    followed by `weave_world_map`'s embedded `[pub-root ["..."]]` program or public `_asserter`.
+    //    followed by `weave_world_map`'s public `_asserter`.
     if let Ok(mut stmt) = conn.prepare(
         "SELECT properties FROM current_nodes
          WHERE id LIKE 'weave_world_map/%' AND type = 'Stream'
@@ -373,25 +418,12 @@ pub(crate) fn resolve_default_map_tile_source_from_store(
         }) {
             let mut asserter_fallback: Option<String> = None;
             for (asserter, props) in rows.flatten() {
-                if let Some(pub_r) = extract_pub_root_from_world_map_program(&props) {
+                if let Some(pub_r) = extract_pub_root_from_raw_props(&props) {
                     return finalize(pub_r);
                 }
-                if let Some(entries) =
-                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it))
-                {
-                    if let Some(pub_r) = entries
-                        .get("tile_publisher")
-                        .or_else(|| entries.get("tile-publisher"))
-                        .or_else(|| entries.get("publisher"))
-                        .and_then(extract_valid_publisher_digest)
-                    {
+                if let Some(it) = mapper::item_from_properties_json(&props) {
+                    if let Some(pub_r) = extract_tile_publisher_from_item_rec(&it, 0) {
                         return finalize(pub_r);
-                    }
-                    if let Some(prog_item) = entries.get("program") {
-                        let emitted = prog_item.emit();
-                        if let Some(pub_r) = extract_pub_root_from_world_map_program(&emitted) {
-                            return finalize(pub_r);
-                        }
                     }
                 }
                 let trimmed_a = asserter.trim();

@@ -16540,4 +16540,36 @@ END:VCARD\r\n";
         );
 
         let _ = phone.stop_location_share(None);
+
+        // 4. Verify a paired device whose SQLite DB ONLY has a DM `[type Message]` wrapping
+        //    `content.flight_map.tile_publisher` (0 `type = 'Map'`, 0 `weave_world_map`, 0 `MapTile`,
+        //    and 0 `"Map Tiles"` `SubverseIdentity` rows!) ALSO auto-discovers `map_tiles_root`!
+        let host_paired = Arc::new(MockLocationHost::new(None));
+        let paired = boot_location_test_node("mapcard_paired_msg_only", host_paired);
+        onboard_pim_node(&paired, "AlicePaired");
+        let seed_msg = paired.eval_kcats(
+            "workspace".to_string(),
+            format!(
+                r##"
+                [[id "msg_flight_1"]
+                 [type Message]
+                 [content [[type FlightStatus]
+                           [id "flight_1"]
+                           [flight_iata "NH108"]
+                           [flight_map [[type Map]
+                                        [title "NH108"]
+                                        [tile_publisher "{map_tiles_root}"]
+                                        [items []]]]]]] association
+                "Flight DM" stream 🔀 📮 🗑️
+                "##
+            ),
+        );
+        assert!(seed_msg.ok, "seeding nested Message failed: {:?}", seed_msg.error_message);
+        let (msg_pub, msg_sid) = maps::resolve_default_map_tile_source(&paired.db_path);
+        assert_eq!(
+            msg_pub.as_deref(),
+            Some(map_tiles_root.as_str()),
+            "must extract tile_publisher nested inside DM [type Message] properties"
+        );
+        assert_eq!(msg_sid.as_deref(), Some(expected_root_sid.as_str()));
     }

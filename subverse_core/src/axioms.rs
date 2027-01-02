@@ -1399,6 +1399,32 @@ pub(crate) async fn follow_target_async(
             }
         }
         if label.is_empty() {
+            for slot in &dht_slots {
+                let prof_sid = derive_profile_stream_id_for_slot(&target_root_bytes, slot);
+                let (prof_items, _) = read_stream_with_frontier(&node.db_path, &prof_sid);
+                for it in prof_items.iter().rev() {
+                    if let Some(e) = extract_assoc_entries(it) {
+                        if e.get("type").and_then(item_as_str).as_deref()
+                            == Some("SubverseIdentity")
+                        {
+                            if let Some(dn) = e
+                                .get("display_name")
+                                .or_else(|| e.get("name"))
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                label = dn;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !label.is_empty() {
+                    break;
+                }
+            }
+        }
+        if label.is_empty() {
             label = crate::UNKNOWN_PUBLIC_NAME.to_string();
         }
 
