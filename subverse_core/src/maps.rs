@@ -259,6 +259,231 @@ pub fn derive_map_cell_stream_cap_item(
     Ok((sid, assoc::Association::derive_iter(pairs).fit()))
 }
 
+fn extract_valid_publisher_digest(val: &Item) -> Option<String> {
+    match val {
+        Item::Bytes(b) if b.len() == 32 => Some(encode_b64(b)),
+        _ => item_as_str(val)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && decode_digest_32(s).is_ok()),
+    }
+}
+
+fn extract_pub_root_from_world_map_program(prog_str: &str) -> Option<String> {
+    for marker in ["[pub-root [\"", "[tile_publisher \"", "[tile-publisher \""] {
+        if let Some(idx) = prog_str.find(marker) {
+            let after = &prog_str[idx + marker.len()..];
+            if let Some(end_q) = after.find('"') {
+                let cand = after[..end_q].trim();
+                if !cand.is_empty() && decode_digest_32(cand).is_ok() {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discovers the active `🗺️ Map Tiles` publisher root address and `maps:root` stream ID from
+/// environment override or SQLite (`Map` cards, `weave_world_map`, `MapTile`/`MapSubstream`
+/// replicas, or followed `"Map Tiles"` `SubverseIdentity` profiles) so `share-location` and
+/// `location map-card` load QuadKey tiles even before `World Map` is opened or after 2-day GC.
+pub(crate) fn resolve_default_map_tile_source_from_store(
+    store: &graph_store::GraphStore,
+) -> (Option<String>, Option<String>) {
+    let finalize = |pub_root: String| -> (Option<String>, Option<String>) {
+        let root_sid = derive_map_cell_stream_cap_item(&pub_root, "")
+            .ok()
+            .map(|(sid, _)| sid);
+        (Some(pub_root), root_sid)
+    };
+
+    if let Ok(env_pub) = std::env::var("SUBVERSE_MAPS_PUBLISHER_ROOT") {
+        let trimmed = env_pub.trim();
+        if !trimmed.is_empty() && decode_digest_32(trimmed).is_ok() {
+            return finalize(trimmed.to_string());
+        }
+    }
+
+    let conn = store.connection();
+
+    // 1. Most recent `[type Map]` node carrying an explicit `tile_publisher` (e.g. `World Map` or `FlightStatus`).
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT properties FROM current_nodes
+         WHERE type = 'Map'
+           AND (properties LIKE '%tile_publisher%' OR properties LIKE '%tile-publisher%')
+         ORDER BY _row_id DESC LIMIT 16",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for props in rows.flatten() {
+                if let Some(entries) =
+                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it))
+                {
+                    if let Some(pub_r) = entries
+                        .get("tile_publisher")
+                        .or_else(|| entries.get("tile-publisher"))
+                        .and_then(extract_valid_publisher_digest)
+                    {
+                        return finalize(pub_r);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Child `Stream` input cap on `weave_world_map` (`root-id` / `script-hash` or `stream_info`),
+    //    followed by `weave_world_map`'s embedded `[pub-root ["..."]]` program or public `_asserter`.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT properties FROM current_nodes
+         WHERE id LIKE 'weave_world_map/%' AND type = 'Stream'
+         ORDER BY _row_id DESC LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for props in rows.flatten() {
+                if let Some(entries) =
+                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it))
+                {
+                    if let Some(pub_r) = entries
+                        .get("root-id")
+                        .or_else(|| entries.get("root_id"))
+                        .or_else(|| entries.get("script-hash"))
+                        .or_else(|| entries.get("script_hash"))
+                        .and_then(extract_valid_publisher_digest)
+                    {
+                        return finalize(pub_r);
+                    }
+                    if let Some(sid) = entries.get("id").and_then(item_as_str) {
+                        if let Ok(inf) = store.stream_info(sid.trim()) {
+                            if let Some(rid) = inf.root_id {
+                                return finalize(encode_b64(&rid));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT _asserter, properties FROM current_nodes
+         WHERE type = 'Weave' AND (id = 'weave_world_map' OR name = 'World Map')
+         ORDER BY _row_id DESC LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            let mut asserter_fallback: Option<String> = None;
+            for (asserter, props) in rows.flatten() {
+                if let Some(pub_r) = extract_pub_root_from_world_map_program(&props) {
+                    return finalize(pub_r);
+                }
+                if let Some(entries) =
+                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it))
+                {
+                    if let Some(pub_r) = entries
+                        .get("tile_publisher")
+                        .or_else(|| entries.get("tile-publisher"))
+                        .or_else(|| entries.get("publisher"))
+                        .and_then(extract_valid_publisher_digest)
+                    {
+                        return finalize(pub_r);
+                    }
+                    if let Some(prog_item) = entries.get("program") {
+                        let emitted = prog_item.emit();
+                        if let Some(pub_r) = extract_pub_root_from_world_map_program(&emitted) {
+                            return finalize(pub_r);
+                        }
+                    }
+                }
+                let trimmed_a = asserter.trim();
+                if asserter_fallback.is_none()
+                    && !trimmed_a.is_empty()
+                    && decode_digest_32(trimmed_a).is_ok()
+                {
+                    asserter_fallback = Some(trimmed_a.to_string());
+                }
+            }
+            if let Some(pub_r) = asserter_fallback {
+                return finalize(pub_r);
+            }
+        }
+    }
+
+    // 3. Most recent `MapTile` or `MapSubstream` replica in `current_nodes`.
+    if let Ok(asserter) = conn.query_row(
+        "SELECT _asserter FROM current_nodes
+         WHERE type IN ('MapTile', 'MapSubstream')
+           AND _asserter IS NOT NULL AND _asserter <> ''
+         ORDER BY _row_id DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        let trimmed = asserter.trim();
+        if !trimmed.is_empty() && decode_digest_32(trimmed).is_ok() {
+            return finalize(trimmed.to_string());
+        }
+    }
+
+    // 4. Followed or local `SubverseIdentity` profile whose display name is `"Map Tiles"`.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT _asserter, name, properties FROM current_nodes
+         WHERE type = 'SubverseIdentity'
+           AND (name = 'Map Tiles' OR properties LIKE '%Map Tiles%')
+         ORDER BY _row_id DESC LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (asserter, col_name, props) in rows.flatten() {
+                let entries_opt =
+                    mapper::item_from_properties_json(&props).and_then(|it| extract_assoc_entries(&it));
+                let disp = entries_opt
+                    .as_ref()
+                    .and_then(|e| {
+                        e.get("display_name")
+                            .or_else(|| e.get("name"))
+                            .and_then(item_as_str)
+                    })
+                    .unwrap_or_else(|| col_name.clone());
+                if disp.trim().eq_ignore_ascii_case("Map Tiles") {
+                    if let Some(addr) = entries_opt
+                        .as_ref()
+                        .and_then(|e| e.get("address").and_then(extract_valid_publisher_digest))
+                    {
+                        return finalize(addr);
+                    }
+                    let trimmed_a = asserter.trim();
+                    if !trimmed_a.is_empty() && decode_digest_32(trimmed_a).is_ok() {
+                        return finalize(trimmed_a.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    (None, None)
+}
+
+pub(crate) fn resolve_default_map_tile_source(db_path: &Path) -> (Option<String>, Option<String>) {
+    if let Ok(env_pub) = std::env::var("SUBVERSE_MAPS_PUBLISHER_ROOT") {
+        let trimmed = env_pub.trim();
+        if !trimmed.is_empty() && decode_digest_32(trimmed).is_ok() {
+            let root_sid = derive_map_cell_stream_cap_item(trimmed, "")
+                .ok()
+                .map(|(sid, _)| sid);
+            return (Some(trimmed.to_string()), root_sid);
+        }
+    }
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return (None, None);
+    };
+    let store = kcats_db::lock_shared_store(&shared);
+    resolve_default_map_tile_source_from_store(&store)
+}
+
 /// Computes an automatic `(center_lat, center_lon, zoom)` fitting a set of `(lat, lon)` coordinates
 /// inside a `width_px × height_px` viewport with padding.
 pub fn auto_fit_bounds_camera(
@@ -526,18 +751,7 @@ impl MapTileManager {
                 }
             }
             if resolved_publisher.is_none() {
-                resolved_publisher = store
-                    .connection()
-                    .query_row(
-                        "SELECT _asserter FROM current_nodes
-                         WHERE type IN ('MapTile', 'MapSubstream')
-                           AND _asserter IS NOT NULL AND _asserter <> ''
-                         LIMIT 1",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .filter(|s| decode_digest_32(s).is_ok());
+                resolved_publisher = resolve_default_map_tile_source_from_store(&store).0;
             }
 
             if !candidate_tile_ids.is_empty() {
@@ -944,22 +1158,31 @@ impl MapTileManager {
             if !newly_acquired_caps.is_empty() || !to_unfollow.is_empty() {
                 let db_path = node.db_path.clone();
                 TOKIO_RT.spawn(async move {
+                    let mut batch_caps: Vec<Item> = Vec::with_capacity(newly_acquired_caps.len());
                     for (sid, cap_item) in newly_acquired_caps {
                         if !sid.is_empty() && !active_owner.is_empty() {
                             grant_stream_to_persona(&db_path, &active_owner, &sid);
                         }
+                        batch_caps.push(cap_item);
+                    }
+                    if !batch_caps.is_empty() {
                         let peer_c = peer_assoc.clone();
+                        let list_item: Item = List::derive_iter(batch_caps).fit();
                         let _ = kcats_db::with_scoped_db_path(
                             db_path.clone(),
-                            kcats_p2p::stream_follow(peer_c, cap_item).into_future(),
+                            kcats_p2p::stream_follow(peer_c, list_item).into_future(),
                         )
                         .await;
                     }
-                    for old_sid in to_unfollow {
+                    if !to_unfollow.is_empty() {
                         let peer_c = peer_assoc.clone();
+                        let unf_list: Item = List::derive_iter(
+                            to_unfollow.into_iter().map(|s| -> Item { s.fit() }),
+                        )
+                        .fit();
                         let _ = kcats_db::with_scoped_db_path(
-                            db_path.clone(),
-                            kcats_p2p::stream_unfollow(peer_c, old_sid.fit()).into_future(),
+                            db_path,
+                            kcats_p2p::stream_unfollow(peer_c, unf_list).into_future(),
                         )
                         .await;
                     }

@@ -16339,3 +16339,205 @@ END:VCARD\r\n";
             repl_unavail.error_message
         );
     }
+
+    #[test]
+    fn os_location_map_card_and_share_location_auto_resolve_map_tiles_publisher() {
+        let fix = sample_rich_location(35.6812, 139.7671, 1_798_800_200_000, Some(90.0));
+        let host_phone = Arc::new(MockLocationHost::new(Some(fix)));
+        let host_bridge = Arc::new(MockLocationHost::new(None));
+        let phone = boot_location_test_node("mapcard_phone", host_phone);
+        let bridge = boot_location_test_node("mapcard_bridge", host_bridge);
+
+        onboard_pim_node(&phone, "Alice");
+        onboard_pim_node(&bridge, "Bridge");
+
+        // 1. Bridge creates a dedicated "Map Tiles" persona, publishes its public profile +
+        //    `weave_world_map`, and seeds `maps:root` (`z=0` tile `tile:0:0:0` PNG in CAS BlobStore).
+        let map_persona_out = bridge.eval_kcats(
+            "workspace".to_string(),
+            r#""Map Tiles" persona [address] 🔍
+               "Map Tiles" set-profile 🗑️"#
+                .to_string(),
+        );
+        assert!(
+            map_persona_out.ok,
+            "creating Map Tiles persona failed: {:?}",
+            map_persona_out.error_message
+        );
+        let map_tiles_root = bridge
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .pop_front()
+            .and_then(|i| item_as_str(&i))
+            .expect("Map Tiles root address");
+        let (expected_root_sid, root_cap_item) =
+            maps::derive_map_cell_stream_cap_item(&map_tiles_root, "").expect("derive maps:root");
+        let root_cap_edn = root_cap_item.emit();
+
+        // Seed a real 1x1 PNG into `maps:root` (`tile:0:0:0`) and publish `weave_world_map` on Bridge
+        let png_bytes = make_gradient_png(8, 8, 40, 120, 210);
+        let png_b64 = encode_b64(&png_bytes);
+        let seed_bridge = bridge.eval_kcats(
+            "workspace".to_string(),
+            format!(
+                r##"
+                #b64 "{png_b64}"
+                [[encrypted 🔳] [chunk-size 65536] [mime-type "image/png"] [filename "0_0_0.png"]]
+                blob-put
+                👥 node [peer] 🔍 🔀 blob-share 🗑️
+                [[id "tile:0:0:0"] [type "MapTile"] [z 0] [x 0] [y 0] [quadkey ""] [blob_ref 1️⃣]] 🎒 association
+                [[key "maps:root"] [title "OSM Map Tiles Root (z0..2)"] [encrypted 🔳] [persona "{map_tiles_root}"]]
+                node [streams open] 🔍 🔀 ask 📤 •🗑️
+                🔀 📮 🗑️
+                [[id "weave_world_map"] [type Weave] [name "World Map"] [title "World Map"] [icon "🗺️"] [inputs [{root_cap_edn}]]] association
+                [[role "public"] [persona "{map_tiles_root}"]]
+                node [streams open] 🔍 🔀 ask 📤 •🗑️
+                🔀 📮 🗑️
+                "##
+            ),
+        );
+        assert!(
+            seed_bridge.ok,
+            "seeding Bridge maps:root failed: {:?}",
+            seed_bridge.error_message
+        );
+
+        // Connect Phone <-> Bridge on loopback and follow `map_tiles_root` (WITHOUT ever launching `weave_world_map`!).
+        let mut br_addr = String::new();
+        for _ in 0..40 {
+            let st = bridge.peer_mesh_status();
+            if let Some(a) = st
+                .listen_addrs
+                .iter()
+                .find(|a| a.contains("/ip4/127.0.0.1/tcp/"))
+            {
+                br_addr = if a.contains("/p2p/") {
+                    a.clone()
+                } else {
+                    format!("{a}/p2p/{}", st.peer_id)
+                };
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!br_addr.is_empty(), "Bridge loopback listen addr");
+        let dial_out = phone.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"node [peer] 🔍 "{br_addr}" peer-connect 🗑️"#),
+        );
+        assert!(dial_out.ok, "peer-connect failed: {:?}", dial_out.error_message);
+        let follow_out = phone.eval_kcats(
+            "workspace".to_string(),
+            format!(r#""{map_tiles_root}" follow 🗑️"#),
+        );
+        assert!(follow_out.ok, "follow Map Tiles failed: {:?}", follow_out.error_message);
+
+        // Wait for Phone to sync `Map Tiles` public profile (`weave_world_map` / `SubverseIdentity`)
+        // while `current_nodes` still has ZERO `MapTile` rows!
+        let mut discovered = false;
+        for _ in 0..45 {
+            let (pub_opt, sid_opt) = maps::resolve_default_map_tile_source(&phone.db_path);
+            if pub_opt.as_deref() == Some(map_tiles_root.as_str())
+                && sid_opt.as_deref() == Some(expected_root_sid.as_str())
+            {
+                discovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            discovered,
+            "Phone must auto-discover Map Tiles publisher from followed profile before any MapTile rows exist"
+        );
+
+        // 2. Verify `location map-card` succeeds on a raw GPS `Location` fix (without `[name]`)
+        //    AND custom `[spec [[[Location loc]] [float]]]` words accept `location` too!
+        let loc_map_out = phone.eval_kcats(
+            "workspace".to_string(),
+            r#"location
+               dictionary "[[lat-of [[spec [[[Location loc]] [float]]] [definition [[lat] 🔍]]]]]" encode inscribe 🔀 🎁
+               [👥 lat-of] localize
+               35.0 > [🗑️ map-card] ["bad lat" error fail] ↔️"#
+                .to_string(),
+        );
+        assert!(
+            loc_map_out.ok,
+            "`location map-card` must succeed without error: {:?}",
+            loc_map_out.error_message
+        );
+        let loc_card_tree = phone.inspect_slot(0).expect("inspect `location map-card`");
+        match &loc_card_tree.nodes[loc_card_tree.root as usize].kind {
+            UiKind::Map {
+                tile_publisher,
+                tile_root_stream_id,
+                markers,
+                ..
+            } => {
+                assert_eq!(markers.len(), 1);
+                assert_eq!(tile_publisher.as_deref(), Some(map_tiles_root.as_str()));
+                assert_eq!(tile_root_stream_id.as_deref(), Some(expected_root_sid.as_str()));
+            }
+            other => panic!("expected UiKind::Map for `location map-card`, got {other:?}"),
+        }
+        phone.drop_slot(0);
+
+        // 3. Verify `"30s" share-location` populates `tile_publisher` & `tile_root_stream_id` AND
+        //    `map_viewport_tiles` loads real PNG tiles (`tile:0:0:0` ancestor fallback at z=14)!
+        let share_out = phone.eval_kcats(
+            "workspace".to_string(),
+            r#""30s" share-location"#.to_string(),
+        );
+        assert!(share_out.ok, "share-location failed: {:?}", share_out.error_message);
+
+        let share_tree = phone.inspect_slot(0).expect("inspect `share-location` stream");
+        let (share_map_id, share_lat, share_lon, share_zoom, share_pub, share_root_sid) =
+            match &share_tree.nodes[share_tree.root as usize].kind {
+                UiKind::Map {
+                    map_id,
+                    initial_center_lat,
+                    initial_center_lon,
+                    initial_zoom,
+                    tile_publisher,
+                    tile_root_stream_id,
+                    ..
+                } => (
+                    map_id.clone(),
+                    *initial_center_lat,
+                    *initial_center_lon,
+                    *initial_zoom,
+                    tile_publisher.clone(),
+                    tile_root_stream_id.clone(),
+                ),
+                other => panic!("expected UiKind::Map for `share-location`, got {other:?}"),
+            };
+        assert_eq!(share_pub.as_deref(), Some(map_tiles_root.as_str()));
+        assert_eq!(share_root_sid.as_deref(), Some(expected_root_sid.as_str()));
+
+        let mut loaded_tiles = Vec::new();
+        for _ in 0..50 {
+            let tiles = phone.map_viewport_tiles(MapViewportQuery {
+                map_id: share_map_id.clone(),
+                center_lat: share_lat,
+                center_lon: share_lon,
+                zoom: share_zoom,
+                width_px: 512,
+                height_px: 512,
+                tile_publisher: share_pub.clone(),
+                tile_root_stream_id: share_root_sid.clone(),
+            });
+            if tiles.iter().any(|t| t.png_bytes.starts_with(b"\x89PNG")) {
+                loaded_tiles = tiles;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !loaded_tiles.is_empty(),
+            "expected `share-location` Map card to sync and render PNG tiles from Map Tiles publisher"
+        );
+
+        let _ = phone.stop_location_share(None);
+    }

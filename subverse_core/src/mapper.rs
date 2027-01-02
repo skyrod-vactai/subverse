@@ -3768,12 +3768,13 @@ impl<'a> ArenaBuilder<'a> {
         entries: &BTreeMap<String, Item>,
         depth: usize,
     ) -> u32 {
-        let map_id = entries
+        let explicit_map_id = entries
             .get("id")
             .or_else(|| entries.get("map_id"))
             .and_then(item_as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("map_{}", self.nodes.len()));
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let map_node_slot = self.nodes.len();
         let title = entries
             .get("title")
             .or_else(|| entries.get("name"))
@@ -4194,6 +4195,25 @@ impl<'a> ArenaBuilder<'a> {
             .filter(|z| z.is_finite())
             .map(|z| z.clamp(1.0, crate::maps::MAX_MAP_ZOOM as f64))
             .unwrap_or(fit_zoom);
+        let map_id = explicit_map_id.unwrap_or_else(|| {
+            format!(
+                "map_{map_node_slot}_{:.4}_{:.4}",
+                initial_center_lat, initial_center_lon
+            )
+        });
+        let (tile_publisher, tile_root_stream_id) = match (tile_publisher, tile_root_stream_id) {
+            (Some(tp), Some(ts)) => (Some(tp), Some(ts)),
+            (Some(tp), None) => {
+                let derived_sid = crate::maps::derive_map_cell_stream_cap_item(&tp, "")
+                    .ok()
+                    .map(|(sid, _)| sid);
+                (Some(tp), derived_sid)
+            }
+            (None, explicit_ts) => {
+                let (def_pub, def_sid) = crate::maps::resolve_default_map_tile_source(self.db_path);
+                (def_pub, explicit_ts.or(def_sid))
+            }
+        };
 
         self.alloc(
             UiKind::Map {
@@ -4438,6 +4458,9 @@ impl<'a> ArenaBuilder<'a> {
             fit_zoom
         };
 
+        let (tile_publisher, tile_root_stream_id) =
+            crate::maps::resolve_default_map_tile_source(self.db_path);
+
         Some(self.alloc(
             UiKind::Map {
                 map_id: format!("loc_map:{stream_id}"),
@@ -4445,8 +4468,8 @@ impl<'a> ArenaBuilder<'a> {
                 initial_center_lat,
                 initial_center_lon,
                 initial_zoom,
-                tile_publisher: None,
-                tile_root_stream_id: None,
+                tile_publisher,
+                tile_root_stream_id,
                 markers,
                 tracks,
             },
@@ -4962,7 +4985,7 @@ fn query_db_track_points(
         if let Ok(mut stmt) = store.connection().prepare(
             "SELECT properties, timestamp FROM current_nodes
              WHERE _stream_id = ?1 AND type = 'Location'
-             ORDER BY timestamp ASC LIMIT 500",
+             ORDER BY seq ASC, timestamp ASC LIMIT 500",
         ) {
             if let Ok(rows) = stmt.query_map([sid], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))

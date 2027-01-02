@@ -276,8 +276,8 @@ fun MapCardView(
         }
 
     if (!showActions) {
-        // Embedded inside a parent card (e.g. materialized FlightStatus card):
-        // render the rounded interactive viewport directly without nested card chrome or duplicate title.
+        // Embedded inside a parent card (e.g. materialized FlightStatus card or DM live-location bubble):
+        // render the rounded interactive viewport directly without nested card chrome.
         InteractiveMapViewport(
             tree = tree,
             map = map,
@@ -286,6 +286,7 @@ fun MapCardView(
             zoom = zoom,
             selectedMarkerId = selectedMarkerId,
             isFullscreen = false,
+            showEmbeddedTitlePill = map.mapId.startsWith("loc_map:"),
             callbacks = callbacks,
             onUpdateCamera = handleCameraUpdate,
             onSelectMarker = { mid -> selectedMarkerId = mid },
@@ -388,6 +389,7 @@ fun MapCardView(
                     zoom = zoom,
                     selectedMarkerId = selectedMarkerId,
                     isFullscreen = false,
+                    showEmbeddedTitlePill = false,
                     callbacks = callbacks,
                     onUpdateCamera = handleCameraUpdate,
                     onSelectMarker = { mid -> selectedMarkerId = mid },
@@ -422,6 +424,7 @@ fun MapCardView(
                     zoom = zoom,
                     selectedMarkerId = selectedMarkerId,
                     isFullscreen = true,
+                    showEmbeddedTitlePill = false,
                     callbacks = callbacks,
                     onUpdateCamera = handleCameraUpdate,
                     onSelectMarker = { mid -> selectedMarkerId = mid },
@@ -472,6 +475,7 @@ private fun InteractiveMapViewport(
     zoom: Double,
     selectedMarkerId: String?,
     isFullscreen: Boolean,
+    showEmbeddedTitlePill: Boolean = false,
     callbacks: UiRenderCallbacks,
     onUpdateCamera: (Double, Double, Double, Boolean) -> Unit,
     onSelectMarker: (String?) -> Unit,
@@ -483,7 +487,12 @@ private fun InteractiveMapViewport(
     var meshTick by remember { mutableIntStateOf(0) }
     var cacheRev by remember { mutableIntStateOf(0) }
     var tiles by remember(map.mapId) { mutableStateOf<List<MapRenderedTile>>(emptyList()) }
+    val currentMap by androidx.compose.runtime.rememberUpdatedState(map)
     val pubKey = map.tilePublisher ?: ""
+    val pubState = remember { mutableStateOf(map.tilePublisher) }
+    val rootSidState = remember { mutableStateOf(map.tileRootStreamId) }
+    pubState.value = map.tilePublisher
+    rootSidState.value = map.tileRootStreamId
 
     // Reactively refresh tiles whenever QuadKey stream commits or CAS tile blobs arrive over P2P
     LaunchedEffect(map.mapId) {
@@ -505,8 +514,8 @@ private fun InteractiveMapViewport(
                 zoom = zoom,
                 widthPx = viewportSize.width,
                 heightPx = viewportSize.height,
-                tilePublisher = map.tilePublisher,
-                tileRootStreamId = map.tileRootStreamId,
+                tilePublisher = pubState.value,
+                tileRootStreamId = rootSidState.value,
                 meshTick = meshTick
             )
         }
@@ -515,7 +524,7 @@ private fun InteractiveMapViewport(
                 val node = SubverseRuntime.node ?: return@collect
                 if (req.widthPx <= 0 || req.heightPx <= 0) return@collect
                 val q = MapViewportQuery(
-                    mapId = map.mapId,
+                    mapId = currentMap.mapId,
                     centerLat = req.centerLat,
                     centerLon = req.centerLon,
                     zoom = req.zoom,
@@ -532,6 +541,7 @@ private fun InteractiveMapViewport(
                     var decodedCount = 0
                     for (t in fetched) {
                         val cacheKey = "$pKey:${t.sourceZ}:${t.sourceX}:${t.sourceY}"
+                        val fallbackKey = ":${t.sourceZ}:${t.sourceX}:${t.sourceY}"
                         val alreadyCached = synchronized(mapTileBitmapCache) {
                             mapTileBitmapCache.get(cacheKey) != null
                         }
@@ -541,6 +551,9 @@ private fun InteractiveMapViewport(
                                 val imgBmp = bmp.asImageBitmap()
                                 synchronized(mapTileBitmapCache) {
                                     mapTileBitmapCache.put(cacheKey, imgBmp)
+                                    if (pKey.isNotEmpty()) {
+                                        mapTileBitmapCache.put(fallbackKey, imgBmp)
+                                    }
                                 }
                                 decodedCount++
                             }
@@ -716,7 +729,10 @@ private fun InteractiveMapViewport(
                         val ax = tx ushr shift
                         val ay = ty ushr shift
                         val key = "$pubKey:$ancZ:$ax:$ay"
-                        val hit = synchronized(mapTileBitmapCache) { mapTileBitmapCache.get(key) }
+                        val hit = synchronized(mapTileBitmapCache) {
+                            mapTileBitmapCache.get(key)
+                                ?: mapTileBitmapCache.get(":$ancZ:$ax:$ay")
+                        }
                         if (hit != null) {
                             resolvedBmp = hit
                             resolvedShift = shift
@@ -880,7 +896,7 @@ private fun InteractiveMapViewport(
             }
         }
 
-        // 3. Top-Left Title Banner in Fullscreen Mode
+        // 3. Top-Left Title Banner in Fullscreen Mode (or compact status pill for embedded live-location cards)
         if (isFullscreen) {
             DisableSelection {
                 Surface(
@@ -908,6 +924,26 @@ private fun InteractiveMapViewport(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+            }
+        } else if (showEmbeddedTitlePill && map.title.isNotBlank()) {
+            DisableSelection {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 10.dp, top = 10.dp, end = 52.dp)
+                ) {
+                    Text(
+                        text = map.title,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
                 }
             }
         }

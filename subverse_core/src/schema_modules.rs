@@ -578,6 +578,21 @@ fn candidate_matches_tag(
     true
 }
 
+fn has_geo_coordinates(entries: &BTreeMap<String, Item>) -> bool {
+    let has_lat = entries
+        .get("lat")
+        .or_else(|| entries.get("latitude"))
+        .and_then(crate::mapper::item_as_f64)
+        .is_some_and(f64::is_finite);
+    let has_lon = entries
+        .get("lon")
+        .or_else(|| entries.get("lng"))
+        .or_else(|| entries.get("longitude"))
+        .and_then(crate::mapper::item_as_f64)
+        .is_some_and(f64::is_finite);
+    (has_lat && has_lon) || entries.contains_key("coordinates")
+}
+
 impl TypeOracle for SchemaModuleRegistry {
     fn check_custom_type(
         &self,
@@ -593,6 +608,17 @@ impl TypeOracle for SchemaModuleRegistry {
             return false;
         };
         let explicit_schema = entries.get("_schema").and_then(item_as_str);
+
+        // System GPS / telemetry `[type Location]` fixes carry `[lat ...]` and `[lon ...]` without
+        // a place `name`, whereas `contacts_and_address.json` aliases `Location` onto `Place`
+        // (`name` required). Accept coordinate-bearing `Location` / `GeoPoint` / `Place` items directly.
+        if expected.namespace.is_none()
+            && matches!(expected.data.as_str(), "Location" | "GeoPoint" | "Place")
+            && matches!(actual_type_name.as_str(), "Location" | "GeoPoint" | "Place")
+            && has_geo_coordinates(&entries)
+        {
+            return true;
+        }
 
         self.refresh_if_needed();
         let guard = self.cache.lock().unwrap();
