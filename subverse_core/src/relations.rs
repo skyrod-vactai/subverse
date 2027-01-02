@@ -1595,19 +1595,20 @@ pub(crate) fn compute_weave_scope_data_for(
         })
         .collect();
 
+    let branch_on_input = focus_idx.is_some_and(|fidx| metas[fidx].branch_on_input);
+
     if slice_indices.len() >= 2
-        && slice_indices
-            .iter()
-            .all(|&i| rollups.contains_key(&metas[i].canonical_id))
+        && (branch_on_input
+            || slice_indices
+                .iter()
+                .all(|&i| rollups.contains_key(&metas[i].canonical_id)))
     {
         slice_indices.sort_by(|&a, &b| {
             let ta = memo[a].as_ref().map_or(w.items[a].sent_at, |s| s.latest_ts);
             let tb = memo[b].as_ref().map_or(w.items[b].sent_at, |s| s.latest_ts);
-            (tb, w.items[b].sent_at, b).cmp(&(ta, w.items[a].sent_at, a))
+            (ta, w.items[a].sent_at, a).cmp(&(tb, w.items[b].sent_at, b))
         });
     }
-
-    let branch_on_input = focus_idx.is_some_and(|fidx| metas[fidx].branch_on_input);
     let scope_key = effective_focus_id.as_deref().unwrap_or("");
     let active_mode = w
         .scope_modes

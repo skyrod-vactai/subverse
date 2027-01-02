@@ -11871,6 +11871,150 @@ END:VCARD\r\n";
     }
 
     #[test]
+    fn test_weave_scope_orders_latest_activity_at_bottom() {
+        let node = boot_ide_test_node("scope_latest_at_bottom");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "scope_order_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid_owned = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("scope_order_room"))
+            .expect("room weave")
+            .weave_id;
+        let wid = wid_owned.as_str();
+
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_alpha"]
+                [name "alpha"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_beta"]
+                [name "beta"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+
+        // Two conversations under ws_alpha, each with a reply so both have rollups
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "conv_1"]
+                [title "First conversation"]
+                [part_of "ws_alpha"]
+                [body "Older topic"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "reply_1"]
+                [title "Reply 1"]
+                [part_of "conv_1"]
+                [body "Reply to first"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "conv_2"]
+                [title "Second conversation"]
+                [part_of "ws_alpha"]
+                [body "Newer topic"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "reply_2"]
+                [title "Reply 2"]
+                [part_of "conv_2"]
+                [body "Reply to second"]] association"#,
+        );
+
+        assert!(wait_until(2500, || node.weave_items(wid.to_string()).len() == 6));
+
+        // Root projects: ws_alpha has newer descendant activity than ws_beta, so ws_alpha is at the bottom
+        let root_view = node.weave_scope_view(wid.to_string());
+        assert_eq!(root_view.items.len(), 2);
+        assert!(
+            find_node_by_id(&root_view.items[0].content, "ws_beta").is_some(),
+            "older project ws_beta should appear above ws_alpha"
+        );
+        assert!(
+            find_node_by_id(&root_view.items[1].content, "ws_alpha").is_some(),
+            "most recently active project ws_alpha should appear at the bottom"
+        );
+
+        // Zoom into ws_alpha: conversations ordered chronologically with latest at bottom
+        node.set_weave_focus(wid.to_string(), Some("ws_alpha".to_string()));
+        let zoomed = node.weave_scope_view(wid.to_string());
+        assert_eq!(zoomed.items.len(), 2);
+        assert!(
+            find_node_by_id(&zoomed.items[0].content, "conv_1").is_some(),
+            "older conversation conv_1 should appear first (top)"
+        );
+        assert!(
+            find_node_by_id(&zoomed.items[1].content, "conv_2").is_some(),
+            "newer conversation conv_2 should appear last (bottom)"
+        );
+
+        // New reply inside conv_1 bumps conv_1 to the bottom as the latest active conversation
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "reply_1b"]
+                [title "Reply 1b"]
+                [part_of "conv_1"]
+                [no_branch? ✅]
+                [body "Fresh follow-up"]] association"#,
+        );
+        assert!(wait_until(2500, || node.weave_items(wid.to_string()).len() == 7));
+        let bumped = node.weave_scope_view(wid.to_string());
+        assert_eq!(bumped.items.len(), 2);
+        assert!(
+            find_node_by_id(&bumped.items[0].content, "conv_2").is_some(),
+            "conv_2 should now be above conv_1"
+        );
+        assert!(
+            find_node_by_id(&bumped.items[1].content, "conv_1").is_some(),
+            "conv_1 should move to the bottom after receiving the latest reply"
+        );
+
+        // Starting a brand-new conversation (no children yet) preserves latest-at-bottom ordering
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "conv_3"]
+                [title "Third conversation"]
+                [part_of "ws_alpha"]
+                [body "Brand new prompt"]] association"#,
+        );
+        assert!(wait_until(2500, || node.weave_items(wid.to_string()).len() == 8));
+        // Auto-branching moves focus into conv_3; return to ws_alpha to check project listing
+        node.set_weave_focus(wid.to_string(), Some("ws_alpha".to_string()));
+        let with_new = node.weave_scope_view(wid.to_string());
+        assert_eq!(with_new.items.len(), 3);
+        assert!(find_node_by_id(&with_new.items[0].content, "conv_2").is_some());
+        assert!(find_node_by_id(&with_new.items[1].content, "conv_1").is_some());
+        assert!(find_node_by_id(&with_new.items[2].content, "conv_3").is_some());
+    }
+
+    #[test]
     fn test_branch_on_input_and_no_branch_override() {
         let node = boot_ide_test_node("branch_on_input");
         let jr = node.eval_kcats(
