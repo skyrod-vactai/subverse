@@ -24,6 +24,9 @@ const DEFAULT_LANDED_GRACE_SECS: i64 = 30 * 60;
 const DEFAULT_MAX_WATCH_TTL_SECS: i64 = 36 * 3600;
 const ETA_SHIFT_THRESHOLD_MINS: i64 = 10;
 const DELAY_ALERT_THRESHOLD_MINS: i64 = 10;
+const STALE_RADAR_SECS: i64 = 8 * 60;
+const OCEANIC_ESTIMATE_REFRESH_SECS: i64 = 180;
+const MAX_ADSB_OBSERVATION_AGE_SECS: i64 = 300;
 
 /// Built-in IATA <-> ICAO carrier code pairs so user inputs like `UA123` or `UAL123`
 /// work seamlessly with both AirLabs (IATA) and free `adsb.lol` / OpenSky (ICAO callsign).
@@ -450,6 +453,8 @@ pub struct FlightSnapshot {
     pub dep_delayed_mins: Option<i64>,
     pub dep_scheduled_ts: Option<i64>,
     pub dep_estimated_ts: Option<i64>,
+    #[serde(default)]
+    pub dep_actual_ts: Option<i64>,
     pub arr_iata: Option<String>,
     pub arr_terminal: Option<String>,
     pub arr_gate: Option<String>,
@@ -474,6 +479,8 @@ pub struct FlightSnapshot {
     pub heading_deg: Option<f64>,
     pub vertical_rate_fpm: Option<i64>,
     pub on_ground: Option<bool>,
+    #[serde(default)]
+    pub position_updated_ms: Option<i64>,
     pub source: String,
     pub fetched_at_ms: i64,
 }
@@ -511,7 +518,7 @@ impl FlightSnapshot {
             vertical_rate_fpm: self.vertical_rate_fpm,
             on_ground: self.on_ground,
             hex: self.hex.clone(),
-            timestamp_ms: self.fetched_at_ms,
+            timestamp_ms: self.position_updated_ms.unwrap_or(self.fetched_at_ms),
             source: self.source.clone(),
         })
     }
@@ -874,6 +881,11 @@ pub fn should_emit_track_point(prev_opt: Option<&TrackPoint>, next: &TrackPoint)
     };
     let dlat = (next.lat - prev.lat).abs();
     let dlon = (next.lon - prev.lon).abs();
+    // Never emit duplicate stationary coordinates (e.g. cached coastal ADS-B fix repeated
+    // across AirLabs polls while the aircraft is over an oceanic radar gap).
+    if dlat < 1e-5 && dlon < 1e-5 && prev.on_ground == next.on_ground {
+        return false;
+    }
     if dlat >= 0.005 || dlon >= 0.005 {
         return true;
     }
@@ -953,6 +965,7 @@ pub struct AdsbObservation {
     pub heading_deg: Option<f64>,
     pub vertical_rate_fpm: Option<i64>,
     pub on_ground: Option<bool>,
+    pub position_updated_ms: Option<i64>,
     pub source: String,
     pub fetched_at_ms: i64,
 }
@@ -1009,6 +1022,18 @@ fn parse_airlabs_response(flight: &NormalizedFlight, body: &serde_json::Value) -
     let dep_delayed = json_i64(resp, "dep_delayed").or_else(|| json_i64(resp, "delayed"));
     let arr_delayed = json_i64(resp, "arr_delayed").or_else(|| json_i64(resp, "delayed"));
 
+    let fetched_at_ms = now_epoch_ms();
+    let lat = json_f64(resp, "lat");
+    let lon = json_f64(resp, "lng").or_else(|| json_f64(resp, "lon"));
+    let position_updated_ms = if valid_flight_coord(lat, lon).is_some() {
+        json_i64(resp, "updated")
+            .filter(|&ts| ts > 1_000_000_000)
+            .map(|ts| ts * 1000)
+            .or(Some(fetched_at_ms))
+    } else {
+        None
+    };
+
     Some(FlightSnapshot {
         flight_iata,
         flight_icao,
@@ -1027,6 +1052,7 @@ fn parse_airlabs_response(flight: &NormalizedFlight, body: &serde_json::Value) -
         dep_delayed_mins: dep_delayed,
         dep_scheduled_ts: json_i64(resp, "dep_time_ts"),
         dep_estimated_ts: json_i64(resp, "dep_estimated_ts"),
+        dep_actual_ts: json_i64(resp, "dep_actual_ts"),
         arr_iata: json_str(resp, "arr_iata"),
         arr_terminal: json_str(resp, "arr_terminal"),
         arr_gate: json_str(resp, "arr_gate"),
@@ -1038,15 +1064,16 @@ fn parse_airlabs_response(flight: &NormalizedFlight, body: &serde_json::Value) -
         arr_scheduled_ts: json_i64(resp, "arr_time_ts"),
         arr_estimated_ts: json_i64(resp, "arr_estimated_ts"),
         progress_pct: json_i64(resp, "percent"),
-        lat: json_f64(resp, "lat"),
-        lon: json_f64(resp, "lng").or_else(|| json_f64(resp, "lon")),
+        lat,
+        lon,
         altitude_ft,
         ground_speed_kt,
         heading_deg: json_f64(resp, "dir"),
         vertical_rate_fpm,
         on_ground: None,
+        position_updated_ms,
         source: "airlabs".to_string(),
-        fetched_at_ms: now_epoch_ms(),
+        fetched_at_ms,
         ..Default::default()
     })
 }
@@ -1102,6 +1129,15 @@ async fn fetch_airlabs_flight(
 fn parse_adsblol_ac(ac: &serde_json::Value) -> Option<AdsbObservation> {
     let lat = json_f64(ac, "lat");
     let lon = json_f64(ac, "lon");
+    valid_flight_coord(lat, lon)?;
+    let seen_pos = json_f64(ac, "seen_pos").or_else(|| json_f64(ac, "seen"));
+    if seen_pos.is_some_and(|s| s > MAX_ADSB_OBSERVATION_AGE_SECS as f64) {
+        return None;
+    }
+    let now_ms = now_epoch_ms();
+    let position_updated_ms = Some(
+        now_ms.saturating_sub((seen_pos.unwrap_or(0.0).max(0.0) * 1000.0).round() as i64),
+    );
     let (altitude_ft, on_ground) = match ac.get("alt_baro") {
         Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("ground") => {
             (Some(0), Some(true))
@@ -1124,9 +1160,20 @@ fn parse_adsblol_ac(ac: &serde_json::Value) -> Option<AdsbObservation> {
         heading_deg: json_f64(ac, "track"),
         vertical_rate_fpm: json_i64(ac, "baro_rate").or_else(|| json_i64(ac, "geom_rate")),
         on_ground,
+        position_updated_ms,
         source: "adsb.lol".to_string(),
-        fetched_at_ms: now_epoch_ms(),
+        fetched_at_ms: now_ms,
     })
+}
+
+async fn fetch_adsblol_url(client: &reqwest::Client, url: &str) -> Option<AdsbObservation> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let ac = body.get("ac")?.as_array()?.first()?;
+    parse_adsblol_ac(ac)
 }
 
 async fn fetch_adsblol(
@@ -1134,23 +1181,22 @@ async fn fetch_adsblol(
     hex_opt: Option<&str>,
     icao_callsign_opt: Option<&str>,
 ) -> Option<AdsbObservation> {
-    let url = if let Some(hex) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("https://api.adsb.lol/v2/hex/{}", hex.to_ascii_lowercase())
-    } else if let Some(cs) = icao_callsign_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        format!(
+    if let Some(hex) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let url = format!("https://api.adsb.lol/v2/hex/{}", hex.to_ascii_lowercase());
+        if let Some(obs) = fetch_adsblol_url(client, &url).await {
+            return Some(obs);
+        }
+    }
+    if let Some(cs) = icao_callsign_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let url = format!(
             "https://api.adsb.lol/v2/callsign/{}",
             cs.to_ascii_uppercase()
-        )
-    } else {
-        return None;
-    };
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+        );
+        if let Some(obs) = fetch_adsblol_url(client, &url).await {
+            return Some(obs);
+        }
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let ac = body.get("ac")?.as_array()?.first()?;
-    parse_adsblol_ac(ac)
+    None
 }
 
 async fn fetch_opensky_by_hex(client: &reqwest::Client, hex: &str) -> Option<AdsbObservation> {
@@ -1164,8 +1210,18 @@ async fn fetch_opensky_by_hex(client: &reqwest::Client, hex: &str) -> Option<Ads
     }
     let body: serde_json::Value = resp.json().await.ok()?;
     let state = body.get("states")?.as_array()?.first()?.as_array()?;
+    let time_pos_secs = state.get(3).and_then(|v| v.as_i64());
     let lon = state.get(5).and_then(|v| v.as_f64());
     let lat = state.get(6).and_then(|v| v.as_f64());
+    valid_flight_coord(lat, lon)?;
+    let now_ms = now_epoch_ms();
+    let pos_ms = time_pos_secs
+        .filter(|&s| s > 1_000_000_000)
+        .map(|s| s * 1000)
+        .unwrap_or(now_ms);
+    if now_ms.saturating_sub(pos_ms) > MAX_ADSB_OBSERVATION_AGE_SECS * 1000 {
+        return None;
+    }
     let alt_m = state.get(7).and_then(|v| v.as_f64());
     let on_ground = state.get(8).and_then(|v| v.as_bool());
     let vel_ms = state.get(9).and_then(|v| v.as_f64());
@@ -1188,8 +1244,9 @@ async fn fetch_opensky_by_hex(client: &reqwest::Client, hex: &str) -> Option<Ads
         heading_deg,
         vertical_rate_fpm: vrate_ms.map(|v| (v * 196.85).round() as i64),
         on_ground,
+        position_updated_ms: Some(pos_ms),
         source: "opensky".to_string(),
-        fetched_at_ms: now_epoch_ms(),
+        fetched_at_ms: now_ms,
     })
 }
 
@@ -1401,53 +1458,46 @@ pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: 
         }
     }
 
-    if let (Some(lat), Some(lon), Some(alat), Some(alon)) =
-        (snap.lat, snap.lon, snap.arr_lat, snap.arr_lon)
-    {
-        let rem_nm = haversine_nm(lat, lon, alat, alon);
-        snap.remaining_nm = Some(rem_nm.round() as i64);
-        if let (Some(dlat), Some(dlon)) = (snap.dep_lat, snap.dep_lon) {
-            let total_nm = haversine_nm(dlat, dlon, alat, alon);
-            if total_nm > 10.0 && (snap.progress_pct.is_none() || snap.source.contains("adsb")) {
-                let pct = ((1.0 - rem_nm / total_nm) * 100.0).clamp(0.0, 100.0).round() as i64;
-                snap.progress_pct = Some(match snap.progress_pct {
-                    Some(prev) => pct.max(prev),
-                    None => pct,
-                });
+    let is_airborne = matches!(
+        snap.status.to_ascii_lowercase().as_str(),
+        "en-route" | "active" | "airborne"
+    );
+    let is_direct_adsb =
+        snap.source.contains("adsb") || snap.source.contains("opensky");
+
+    if let Some(resolved) = resolve_flight_position(snap, &[], snap.fetched_at_ms) {
+        if let Some(rem_nm) = resolved.remaining_nm {
+            snap.remaining_nm = Some(rem_nm);
+            // Compute live ETA from ground speed when airborne and no API ETA is present
+            let gs = snap.ground_speed_kt.unwrap_or(0);
+            if gs >= 80 && is_airborne {
+                let rem_mins = ((rem_nm as f64 / (gs as f64)) * 60.0).round().max(1.0) as i64;
+                snap.eta_remaining_mins = Some(rem_mins);
+                if !snap.source.starts_with("airlabs") {
+                    let eta_ts = (snap.fetched_at_ms / 1000) + rem_mins * 60;
+                    snap.arr_estimated_ts = Some(eta_ts);
+                    let hhmm = DateTime::<Utc>::from_timestamp(eta_ts, 0)
+                        .map(|dt| dt.format("%H:%M UTC").to_string())
+                        .unwrap_or_default();
+                    let dur = if rem_mins >= 60 {
+                        format!("~{}h {:02}m", rem_mins / 60, rem_mins % 60)
+                    } else {
+                        format!("~{rem_mins}m")
+                    };
+                    if !hhmm.is_empty() {
+                        snap.arr_estimated = Some(format!("{hhmm} ({dur})"));
+                    }
+                }
             }
         }
-        // Compute live ETA from ground speed when airborne and no API ETA is present
-        let gs = snap.ground_speed_kt.unwrap_or(0);
-        let is_airborne = matches!(
-            snap.status.to_ascii_lowercase().as_str(),
-            "en-route" | "active" | "airborne"
-        );
-        if gs >= 80 && is_airborne {
-            let rem_mins = ((rem_nm / (gs as f64)) * 60.0).round().max(1.0) as i64;
-            snap.eta_remaining_mins = Some(rem_mins);
-            if !snap.source.starts_with("airlabs") {
-                let eta_ts = (snap.fetched_at_ms / 1000) + rem_mins * 60;
-                snap.arr_estimated_ts = Some(eta_ts);
-                let hhmm = DateTime::<Utc>::from_timestamp(eta_ts, 0)
-                    .map(|dt| dt.format("%H:%M UTC").to_string())
-                    .unwrap_or_default();
-                let dur = if rem_mins >= 60 {
-                    format!("~{}h {:02}m", rem_mins / 60, rem_mins % 60)
-                } else {
-                    format!("~{rem_mins}m")
-                };
-                if !hhmm.is_empty() {
-                    snap.arr_estimated = Some(format!("{hhmm} ({dur})"));
-                }
+        if let Some(pct) = resolved.progress_pct {
+            if resolved.is_estimated || snap.progress_pct.is_none() || is_direct_adsb {
+                snap.progress_pct = Some(pct);
             }
         }
     }
 
     // Prefer scheduled/estimated arrival timestamp countdown when airborne (accounts for descent & approach)
-    let is_airborne = matches!(
-        snap.status.to_ascii_lowercase().as_str(),
-        "en-route" | "active" | "airborne"
-    );
     if is_airborne && snap.fetched_at_ms > 0 {
         let ref_secs = snap.fetched_at_ms / 1000;
         if let Some(arr_ts) = snap.arr_estimated_ts.or(snap.arr_scheduled_ts) {
@@ -1473,6 +1523,13 @@ async fn fetch_free_adsb(
     None
 }
 
+fn coords_moved(prev: Option<(f64, f64)>, next: (f64, f64), min_deg: f64) -> bool {
+    match prev {
+        Some((plat, plon)) => (next.0 - plat).abs() >= min_deg || (next.1 - plon).abs() >= min_deg,
+        None => true,
+    }
+}
+
 fn merge_adsb_into_snapshot(
     base_opt: Option<&FlightSnapshot>,
     flight: &NormalizedFlight,
@@ -1496,12 +1553,20 @@ fn merge_adsb_into_snapshot(
     if snap.reg_number.is_none() && obs.reg_number.is_some() {
         snap.reg_number = obs.reg_number.clone();
     }
-    if snap.aircraft_icao.is_none() && obs.aircraft_icao.is_some() {
+    // Live ADS-B transponder airframe type (e.g. B789) is more reliable than static schedule equipment
+    if obs.aircraft_icao.is_some() {
         snap.aircraft_icao = obs.aircraft_icao.clone();
     }
-    if obs.lat.is_some() && obs.lon.is_some() {
-        snap.lat = obs.lat;
-        snap.lon = obs.lon;
+    if let Some((nlat, nlon)) = valid_flight_coord(obs.lat, obs.lon) {
+        let prev_coords = valid_flight_coord(snap.lat, snap.lon);
+        let moved = coords_moved(prev_coords, (nlat, nlon), 0.001);
+        snap.lat = Some(nlat);
+        snap.lon = Some(nlon);
+        if moved || obs.on_ground == Some(true) {
+            snap.position_updated_ms = obs.position_updated_ms.or(Some(obs.fetched_at_ms));
+        } else if snap.position_updated_ms.is_none() {
+            snap.position_updated_ms = obs.position_updated_ms.or(Some(obs.fetched_at_ms));
+        }
     }
     if obs.altitude_ft.is_some() {
         snap.altitude_ft = obs.altitude_ft;
@@ -1534,6 +1599,82 @@ fn merge_adsb_into_snapshot(
     };
     snap.fetched_at_ms = obs.fetched_at_ms;
     snap
+}
+
+pub fn merge_airlabs_with_previous(
+    prev: &FlightSnapshot,
+    mut al_snap: FlightSnapshot,
+    got_live_adsb: bool,
+) -> FlightSnapshot {
+    // Preserve known aircraft identity & gate assignments if omitted on an intermediate poll
+    al_snap.hex = al_snap.hex.or_else(|| prev.hex.clone());
+    // Prefer live ADS-B airframe type if previous snapshot had live ADS-B identity
+    if (got_live_adsb || prev.source.contains("adsb")) && prev.aircraft_icao.is_some() {
+        al_snap.aircraft_icao = prev.aircraft_icao.clone();
+    } else {
+        al_snap.aircraft_icao = al_snap.aircraft_icao.or_else(|| prev.aircraft_icao.clone());
+    }
+    al_snap.reg_number = al_snap.reg_number.or_else(|| prev.reg_number.clone());
+    al_snap.flight_icao = al_snap.flight_icao.or_else(|| prev.flight_icao.clone());
+    al_snap.dep_terminal = al_snap.dep_terminal.or_else(|| prev.dep_terminal.clone());
+    al_snap.dep_gate = al_snap.dep_gate.or_else(|| prev.dep_gate.clone());
+    al_snap.dep_actual_ts = al_snap.dep_actual_ts.or(prev.dep_actual_ts);
+    al_snap.arr_terminal = al_snap.arr_terminal.or_else(|| prev.arr_terminal.clone());
+    al_snap.arr_gate = al_snap.arr_gate.or_else(|| prev.arr_gate.clone());
+    al_snap.arr_baggage = al_snap.arr_baggage.or_else(|| prev.arr_baggage.clone());
+    // Do not downgrade live ADS-B airborne status back to scheduled
+    if prev.status.eq_ignore_ascii_case("en-route")
+        && prev.altitude_ft.unwrap_or(0) > 400
+        && al_snap.status.eq_ignore_ascii_case("scheduled")
+    {
+        al_snap.status = "en-route".to_string();
+    }
+
+    let prev_coords = valid_flight_coord(prev.lat, prev.lon);
+    let al_coords = valid_flight_coord(al_snap.lat, al_snap.lon);
+    let prev_pos_ts = prev.position_updated_ms;
+    let al_pos_ts = al_snap.position_updated_ms;
+
+    let keep_prev_pos = if let Some((plat, plon)) = prev_coords {
+        if got_live_adsb {
+            true
+        } else {
+            match al_coords {
+                None => true,
+                Some((alat, alon)) => {
+                    let al_same_as_prev = !coords_moved(Some((plat, plon)), (alat, alon), 0.005);
+                    let prev_is_newer = match (prev_pos_ts, al_pos_ts) {
+                        (Some(pt), Some(at)) => pt >= at,
+                        _ => false,
+                    };
+                    al_same_as_prev || prev_is_newer
+                }
+            }
+        }
+    } else {
+        false
+    };
+
+    if keep_prev_pos {
+        al_snap.lat = prev.lat;
+        al_snap.lon = prev.lon;
+        al_snap.altitude_ft = prev.altitude_ft.or(al_snap.altitude_ft);
+        al_snap.ground_speed_kt = prev.ground_speed_kt.or(al_snap.ground_speed_kt);
+        al_snap.heading_deg = prev.heading_deg.or(al_snap.heading_deg);
+        al_snap.vertical_rate_fpm = prev.vertical_rate_fpm.or(al_snap.vertical_rate_fpm);
+        al_snap.on_ground = prev.on_ground.or(al_snap.on_ground);
+        // Never bump position_updated_ms to now when reusing an unmoved/previous position!
+        al_snap.position_updated_ms = match (prev_pos_ts, al_pos_ts) {
+            (Some(pt), Some(at)) if !got_live_adsb => Some(pt.min(at)),
+            (Some(pt), _) => Some(pt),
+            (None, Some(at)) if al_coords.is_some() => Some(at),
+            _ => None,
+        };
+        if got_live_adsb && prev.source.contains("adsb") {
+            al_snap.source = prev.source.clone();
+        }
+    }
+    al_snap
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,6 +1730,14 @@ impl PersistedFlightsState {
             if w.track_history.is_empty() {
                 if let Some(ref pt) = w.last_track_point {
                     w.track_history.push(pt.clone());
+                }
+            }
+            if let Some(ref mut snap) = w.last_snapshot {
+                if snap.position_updated_ms.is_none() {
+                    if let Some(rc) = valid_flight_coord(snap.lat, snap.lon) {
+                        snap.position_updated_ms =
+                            infer_radar_timestamp_ms(snap, &w.track_history, rc);
+                    }
                 }
             }
         }
@@ -1843,7 +1992,12 @@ pub fn build_flight_state_item(flight: &NormalizedFlight, snap: &FlightSnapshot,
     if let Some(v) = snap.arr_delayed_mins {
         pairs.push(("arr_delayed_mins", Item::Int(v)));
     }
-    if let Some(v) = snap.progress_pct {
+    let resolved = resolve_flight_position(snap, &[], snap.fetched_at_ms);
+    if let Some(v) = resolved
+        .as_ref()
+        .and_then(|r| if r.is_estimated { r.progress_pct } else { snap.progress_pct.or(r.progress_pct) })
+        .or(snap.progress_pct)
+    {
         pairs.push(("progress_pct", Item::Int(v)));
     }
     let dep_c = valid_flight_coord(snap.dep_lat, snap.dep_lon)
@@ -1858,18 +2012,27 @@ pub fn build_flight_state_item(flight: &NormalizedFlight, snap: &FlightSnapshot,
         pairs.push(("arr_lat", Item::Float(alat)));
         pairs.push(("arr_lon", Item::Float(alon)));
     }
-    if let Some((lat, lon)) = valid_flight_coord(snap.lat, snap.lon) {
+    if let Some(ref r) = resolved {
+        pairs.push(("lat", Item::Float(r.lat)));
+        pairs.push(("lon", Item::Float(r.lon)));
+        if r.is_estimated {
+            pairs.push(("position_estimated?", true.fit()));
+        }
+        if let Some(h) = r.heading_deg {
+            pairs.push(("heading_deg", Item::Float(h)));
+        }
+    } else if let Some((lat, lon)) = valid_flight_coord(snap.lat, snap.lon) {
         pairs.push(("lat", Item::Float(lat)));
         pairs.push(("lon", Item::Float(lon)));
+        if let Some(v) = snap.heading_deg {
+            pairs.push(("heading_deg", Item::Float(v)));
+        }
     }
     if let Some(v) = snap.altitude_ft {
         pairs.push(("altitude_ft", Item::Int(v)));
     }
     if let Some(v) = snap.ground_speed_kt {
         pairs.push(("ground_speed_kt", Item::Int(v)));
-    }
-    if let Some(v) = snap.heading_deg {
-        pairs.push(("heading_deg", Item::Float(v)));
     }
     assoc_pairs(pairs)
 }
@@ -1934,13 +2097,24 @@ pub fn remaining_flight_mins_at(snap: &FlightSnapshot, ref_ms: i64) -> Option<i6
     snap.eta_remaining_mins.filter(|&m| m > 0 && m <= 24 * 60)
 }
 
-fn format_remaining_time_and_miles(rem_mins: Option<i64>, rem_nm: Option<i64>) -> Option<String> {
+fn format_remaining_time_and_miles(
+    rem_mins: Option<i64>,
+    rem_nm: Option<i64>,
+    approx_miles: bool,
+) -> Option<String> {
     let t_opt = rem_mins.filter(|&m| m > 0).map(format_duration_hm);
-    let mi_opt = rem_nm.filter(|&nm| nm > 0).map(nm_to_miles);
+    let mi_opt = rem_nm.filter(|&nm| nm > 0).map(|nm| {
+        let mi = nm_to_miles(nm);
+        if approx_miles {
+            format!("~{mi} mi left")
+        } else {
+            format!("{mi} mi left")
+        }
+    });
     match (t_opt, mi_opt) {
-        (Some(t), Some(mi)) => Some(format!("{t} · {mi} mi left")),
+        (Some(t), Some(mi)) => Some(format!("{t} · {mi}")),
         (Some(t), None) => Some(format!("{t} left")),
-        (None, Some(mi)) => Some(format!("{mi} mi left")),
+        (None, Some(mi)) => Some(mi),
         (None, None) => None,
     }
 }
@@ -1989,6 +2163,290 @@ fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64
     let y = dlam.sin() * phi2.cos();
     let x = phi1.cos() * phi2.sin() - phi1.sin() * phi2.cos() * dlam.cos();
     Some((y.atan2(x).to_degrees() + 360.0) % 360.0)
+}
+
+fn great_circle_interpolate(lat1: f64, lon1: f64, lat2: f64, lon2: f64, t: f64) -> (f64, f64) {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return (lat1.clamp(-85.05112878, 85.05112878), lon1);
+    }
+    if t >= 1.0 {
+        return (lat2.clamp(-85.05112878, 85.05112878), lon2);
+    }
+    let to_xyz = |la: f64, lo: f64| -> (f64, f64, f64) {
+        let lar = la.to_radians();
+        let lor = lo.to_radians();
+        (lar.cos() * lor.cos(), lar.cos() * lor.sin(), lar.sin())
+    };
+    let (x1, y1, z1) = to_xyz(lat1, lon1);
+    let (x2, y2, z2) = to_xyz(lat2, lon2);
+    let dot = (x1 * x2 + y1 * y2 + z1 * z2).clamp(-1.0, 1.0);
+    let omega = dot.acos();
+    if omega < 1e-5 {
+        return (
+            (lat1 + t * (lat2 - lat1)).clamp(-85.05112878, 85.05112878),
+            lon1 + t * (lon2 - lon1),
+        );
+    }
+    let sin_omega = omega.sin();
+    let a = ((1.0 - t) * omega).sin() / sin_omega;
+    let b = (t * omega).sin() / sin_omega;
+    let x = a * x1 + b * x2;
+    let y = a * y1 + b * y2;
+    let z = a * z1 + b * z2;
+    let lat = z.atan2((x * x + y * y).sqrt()).to_degrees();
+    let lon = y.atan2(x).to_degrees();
+    (lat.clamp(-85.05112878, 85.05112878), lon)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedFlightPosition {
+    pub lat: f64,
+    pub lon: f64,
+    pub heading_deg: Option<f64>,
+    pub remaining_nm: Option<i64>,
+    pub progress_pct: Option<i64>,
+    pub is_estimated: bool,
+    pub radar_ts_ms: Option<i64>,
+}
+
+fn infer_radar_timestamp_ms(
+    snap: &FlightSnapshot,
+    track_history: &[TrackPoint],
+    radar_coords: (f64, f64),
+) -> Option<i64> {
+    if let Some(ts) = snap.position_updated_ms.filter(|&t| t > 0) {
+        return Some(ts);
+    }
+    // Walk backwards through any trailing duplicate/stationary points at radar_coords
+    // so legacy persisted snapshots recover the true time of the last actual movement.
+    let mut cluster_start: Option<i64> = None;
+    for pt in track_history.iter().rev() {
+        if (pt.lat - radar_coords.0).abs() < 0.005 && (pt.lon - radar_coords.1).abs() < 0.005 {
+            if pt.timestamp_ms > 0 {
+                cluster_start = Some(pt.timestamp_ms);
+            }
+        } else {
+            break;
+        }
+    }
+    cluster_start
+}
+
+/// Resolves the best display position for a flight at `ref_ms`.
+///
+/// When live terrestrial ADS-B is fresh, returns the actual observed radar position.
+/// When an airborne flight enters an oceanic or terrestrial radar gap (stale or missing
+/// radar fix while flight progress continues advancing), projects an estimated position
+/// along the great-circle route from the last real radar fix (or origin) to the destination
+/// so the map, remaining miles, and progress bar stay consistent without polluting the
+/// recorded ADS-B track history.
+pub fn resolve_flight_position(
+    snap: &FlightSnapshot,
+    track_history: &[TrackPoint],
+    ref_ms: i64,
+) -> Option<ResolvedFlightPosition> {
+    let dep_coords = valid_flight_coord(snap.dep_lat, snap.dep_lon)
+        .or_else(|| snap.dep_iata.as_deref().and_then(airport_coords));
+    let arr_coords = valid_flight_coord(snap.arr_lat, snap.arr_lon)
+        .or_else(|| snap.arr_iata.as_deref().and_then(airport_coords));
+    let radar_coords = valid_flight_coord(snap.lat, snap.lon).or_else(|| {
+        track_history
+            .last()
+            .and_then(|p| valid_flight_coord(Some(p.lat), Some(p.lon)))
+    });
+    let radar_ts_ms = radar_coords.and_then(|rc| infer_radar_timestamp_ms(snap, track_history, rc));
+    let radar_age_secs = match (ref_ms > 0, radar_ts_ms) {
+        (true, Some(rts)) => Some(((ref_ms - rts) / 1000).max(0)),
+        _ => None,
+    };
+
+    let status_low = snap.status.to_ascii_lowercase();
+    let is_airborne = matches!(status_low.as_str(), "en-route" | "active" | "airborne");
+    let total_nm = match (dep_coords, arr_coords) {
+        (Some((dlat, dlon)), Some((alat, alon))) => {
+            let d = haversine_nm(dlat, dlon, alat, alon);
+            (d > 10.0).then_some(d)
+        }
+        _ => None,
+    };
+    let radar_rem_nm = match (radar_coords, arr_coords) {
+        (Some((rlat, rlon)), Some((alat, alon))) => Some(haversine_nm(rlat, rlon, alat, alon)),
+        _ => None,
+    };
+    let radar_frac = match (radar_rem_nm, total_nm) {
+        (Some(rem), Some(tot)) => Some((1.0 - rem / tot).clamp(0.0, 0.99)),
+        _ => None,
+    };
+
+    if !is_airborne {
+        let (rlat, rlon) = radar_coords?;
+        let hdg = snap
+            .heading_deg
+            .filter(|h| h.is_finite())
+            .or_else(|| {
+                track_history
+                    .last()
+                    .and_then(|p| p.heading_deg)
+                    .filter(|h| h.is_finite())
+            });
+        return Some(ResolvedFlightPosition {
+            lat: rlat,
+            lon: rlon,
+            heading_deg: hdg,
+            remaining_nm: radar_rem_nm.map(|nm| nm.round() as i64),
+            progress_pct: snap.progress_pct,
+            is_estimated: false,
+            radar_ts_ms,
+        });
+    }
+
+    let is_direct_adsb = snap.source.contains("adsb") || snap.source.contains("opensky");
+    let is_direct_fresh_adsb =
+        is_direct_adsb && radar_coords.is_some() && radar_age_secs.is_some_and(|a| a < STALE_RADAR_SECS);
+    let radar_is_time_stale =
+        radar_coords.is_some() && radar_age_secs.is_some_and(|a| a >= STALE_RADAR_SECS);
+
+    let ref_secs = ref_ms / 1000;
+    let dep_ts = snap
+        .dep_actual_ts
+        .or(snap.dep_estimated_ts)
+        .or(snap.dep_scheduled_ts);
+    let arr_ts = snap.arr_estimated_ts.or(snap.arr_scheduled_ts);
+
+    let time_frac = match (ref_ms > 0, dep_ts, arr_ts) {
+        (true, Some(dts), Some(ats)) if ats > dts + 600 && ref_secs > dts => {
+            Some(((ref_secs - dts) as f64 / (ats - dts) as f64).clamp(0.01, 0.98))
+        }
+        _ => None,
+    };
+
+    // Smoothly advance an AirLabs/schedule progress_pct when ref_ms > snap.fetched_at_ms
+    // using the ratio of remaining time to arrival so delays never distort progress.
+    let pct_frac = snap
+        .progress_pct
+        .filter(|&p| p > 0 && p < 100)
+        .map(|p| {
+            let base = (p as f64 / 100.0).clamp(0.01, 0.98);
+            if ref_ms > snap.fetched_at_ms && snap.fetched_at_ms > 0 {
+                if let Some(ats) = arr_ts {
+                    let fetched_secs = snap.fetched_at_ms / 1000;
+                    let rem0 = ats - fetched_secs;
+                    let rem_now = ats - ref_secs;
+                    if rem0 > 120 && rem_now >= 0 && rem_now < rem0 {
+                        let advanced = 1.0 - (1.0 - base) * (rem_now as f64 / rem0 as f64);
+                        return advanced.clamp(base, 0.98);
+                    }
+                }
+            }
+            base
+        });
+
+    let dr_frac = match (radar_is_time_stale, radar_age_secs, radar_rem_nm, total_nm) {
+        (true, Some(age), Some(rrem), Some(tot)) => {
+            let gs = snap.ground_speed_kt.unwrap_or(0);
+            if gs >= 80 && age > 0 {
+                let dr_nm = (gs as f64) * (age as f64 / 3600.0);
+                let est_rem = (rrem - dr_nm).max(tot * 0.02);
+                Some((1.0 - est_rem / tot).clamp(0.01, 0.98))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let best_sched_frac = pct_frac.or(time_frac);
+
+    // Case 1: Airborne with no radar coordinates yet -> project along dep -> arr
+    if radar_coords.is_none() {
+        if let (Some((dlat, dlon)), Some((alat, alon)), Some(ef)) =
+            (dep_coords, arr_coords, best_sched_frac)
+        {
+            let (elat, elon) = great_circle_interpolate(dlat, dlon, alat, alon, ef);
+            let rem_nm = haversine_nm(elat, elon, alat, alon).round() as i64;
+            let hdg = initial_bearing_deg(elat, elon, alat, alon);
+            return Some(ResolvedFlightPosition {
+                lat: elat,
+                lon: elon,
+                heading_deg: hdg,
+                remaining_nm: Some(rem_nm),
+                progress_pct: Some((ef * 100.0).round().clamp(1.0, 98.0) as i64),
+                is_estimated: true,
+                radar_ts_ms: None,
+            });
+        }
+        return None;
+    }
+
+    let (rlat, rlon) = radar_coords.unwrap();
+
+    // Case 2 & 3: Have last radar fix, check whether it is stale or severely behind progress
+    if !is_direct_fresh_adsb {
+        if let (Some((alat, alon)), Some(rrem), Some(rfrac)) = (arr_coords, radar_rem_nm, radar_frac)
+        {
+            let est_frac_opt = if radar_is_time_stale {
+                let target = best_sched_frac.or(dr_frac);
+                match target {
+                    Some(tf) if tf > rfrac + 0.01 => Some(tf),
+                    _ => dr_frac.filter(|&df| df > rfrac + 0.01),
+                }
+            } else if let Some(tf) = best_sched_frac {
+                let delta = tf - rfrac;
+                let u = (delta / (1.0 - rfrac).max(0.05)).clamp(0.0, 0.98);
+                let gap_nm = rrem * u;
+                // Catch stale AirLabs/persisted coastal coordinates lagging far behind flight progress
+                if delta >= 0.15 && gap_nm >= 100.0 {
+                    Some(tf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ef) = est_frac_opt {
+                let u = ((ef - rfrac) / (1.0 - rfrac).max(0.02)).clamp(0.0, 0.98);
+                let (elat, elon) = great_circle_interpolate(rlat, rlon, alat, alon, u);
+                let rem_nm = haversine_nm(elat, elon, alat, alon).round() as i64;
+                let hdg = initial_bearing_deg(elat, elon, alat, alon);
+                return Some(ResolvedFlightPosition {
+                    lat: elat,
+                    lon: elon,
+                    heading_deg: hdg,
+                    remaining_nm: Some(rem_nm),
+                    progress_pct: Some((ef * 100.0).round().clamp(1.0, 98.0) as i64),
+                    is_estimated: true,
+                    radar_ts_ms,
+                });
+            }
+        }
+    }
+
+    // Fresh live radar fix (or insufficient route metadata to project)
+    let live_pct = radar_frac
+        .map(|rf| (rf * 100.0).clamp(0.0, 100.0).round() as i64)
+        .filter(|_| is_direct_adsb || snap.progress_pct.is_none())
+        .or(snap.progress_pct);
+    let hdg = snap
+        .heading_deg
+        .filter(|h| h.is_finite())
+        .or_else(|| {
+            track_history
+                .last()
+                .and_then(|p| p.heading_deg)
+                .filter(|h| h.is_finite())
+        })
+        .or_else(|| arr_coords.and_then(|(alat, alon)| initial_bearing_deg(rlat, rlon, alat, alon)));
+    Some(ResolvedFlightPosition {
+        lat: rlat,
+        lon: rlon,
+        heading_deg: hdg,
+        remaining_nm: radar_rem_nm.map(|nm| nm.round() as i64),
+        progress_pct: live_pct,
+        is_estimated: false,
+        radar_ts_ms,
+    })
 }
 
 fn great_circle_arc_points(
@@ -2101,6 +2559,7 @@ fn build_flight_map_item(
     flight: &NormalizedFlight,
     snap: &FlightSnapshot,
     track_history: &[TrackPoint],
+    resolved: Option<&ResolvedFlightPosition>,
     from_line: &str,
     to_line: &str,
     description: &str,
@@ -2115,15 +2574,17 @@ fn build_flight_map_item(
         .or_else(|| snap.dep_iata.as_deref().and_then(airport_coords));
     let arr_coords = valid_flight_coord(snap.arr_lat, snap.arr_lon)
         .or_else(|| snap.arr_iata.as_deref().and_then(airport_coords));
-    let live_coords = valid_flight_coord(snap.lat, snap.lon).or_else(|| {
+    let radar_coords = valid_flight_coord(snap.lat, snap.lon).or_else(|| {
         track_history
             .last()
             .and_then(|p| valid_flight_coord(Some(p.lat), Some(p.lon)))
     });
+    let display_coords = resolved.map(|r| (r.lat, r.lon)).or(radar_coords);
+    let is_estimated = resolved.is_some_and(|r| r.is_estimated);
 
     if dep_coords.is_none()
         && arr_coords.is_none()
-        && live_coords.is_none()
+        && display_coords.is_none()
         && track_history.is_empty()
     {
         return None;
@@ -2179,13 +2640,14 @@ fn build_flight_map_item(
         ]));
     }
 
-    if let Some((ac_lat, ac_lon)) = live_coords {
+    if let Some((ac_lat, ac_lon)) = display_coords {
         let skip_overlap_landed = is_landed
             && arr_coords.is_some_and(|(alat, alon)| haversine_nm(ac_lat, ac_lon, alat, alon) < 5.0);
         if !skip_overlap_landed {
-            let hdg = snap
-                .heading_deg
+            let hdg = resolved
+                .and_then(|r| r.heading_deg)
                 .filter(|h| h.is_finite())
+                .or_else(|| snap.heading_deg.filter(|h| h.is_finite()))
                 .or_else(|| {
                     track_history
                         .last()
@@ -2197,18 +2659,38 @@ fn build_flight_map_item(
                         initial_bearing_deg(ac_lat, ac_lon, alat, alon)
                     })
                 });
-            let ac_sub = match (telemetry_opt, rem_summary_opt) {
-                (Some(t), Some(r)) => format!("{t} · {r}"),
-                (Some(t), None) => t.to_string(),
-                (None, Some(r)) => format!("{} · {r}", snap.status_badge()),
-                (None, None) => snap.status_badge(),
+            let ac_sub = if is_estimated {
+                match rem_summary_opt {
+                    Some(r) => format!("Est. position · {r}"),
+                    None => "Est. position (out of radar coverage)".to_string(),
+                }
+            } else {
+                match (telemetry_opt, rem_summary_opt) {
+                    (Some(t), Some(r)) => format!("{t} · {r}"),
+                    (Some(t), None) => t.to_string(),
+                    (None, Some(r)) => format!("{} · {r}", snap.status_badge()),
+                    (None, None) => snap.status_badge(),
+                }
             };
             let mut md_lines = vec![
                 format!("# ✈️ {} · {}", snap.flight_iata, snap.route_display()),
                 format!("**Status:** {}", description),
             ];
+            if is_estimated {
+                let radar_note = resolved
+                    .and_then(|r| r.radar_ts_ms)
+                    .map(|ts| format!(" (last radar fix at {})", format_utc_hhmm(ts)))
+                    .unwrap_or_default();
+                md_lines.push(format!(
+                    "**Position:** Estimated along great-circle route — out of terrestrial ADS-B coverage{radar_note}"
+                ));
+            }
             if let Some(t) = telemetry_opt {
-                md_lines.push(format!("**Telemetry:** `{t}`"));
+                if is_estimated {
+                    md_lines.push(format!("**Last Radar Telemetry:** `{t}`"));
+                } else {
+                    md_lines.push(format!("**Telemetry:** `{t}`"));
+                }
             }
             if let Some(r) = rem_summary_opt {
                 md_lines.push(format!("**Remaining:** {r}"));
@@ -2216,18 +2698,20 @@ fn build_flight_map_item(
             md_lines.push(format!("**From:** {from_line}"));
             md_lines.push(format!("**To:** {to_line}"));
             md_lines.push(format!("**Coordinates:** `{ac_lat:.4}, {ac_lon:.4}`"));
+            let ac_color = if is_landed {
+                "#22C55E"
+            } else if is_estimated {
+                "#38BDF8"
+            } else {
+                "#0EA5E9"
+            };
             let mut ac_pairs = vec![
                 ("type", fit!("Location")),
                 ("id", format!("ac:{fid}").fit()),
                 ("lat", Item::Float(ac_lat)),
                 ("lon", Item::Float(ac_lon)),
                 ("icon", "✈️".to_string().fit()),
-                (
-                    "color",
-                    (if is_landed { "#22C55E" } else { "#0EA5E9" })
-                        .to_string()
-                        .fit(),
-                ),
+                ("color", ac_color.to_string().fit()),
                 ("title", snap.flight_iata.clone().fit()),
                 ("subtitle", ac_sub.fit()),
                 ("summary", md_lines.join("\n\n").fit()),
@@ -2244,9 +2728,10 @@ fn build_flight_map_item(
         || is_landed
         || snap.dep_actual.is_some()
         || !track_history.is_empty()
-        || live_coords.is_some();
+        || display_coords.is_some();
 
     if has_departed {
+        // 1. Confirmed flown ADS-B track (strictly real radar observations)
         let mut flown_pts: Vec<(f64, f64)> = Vec::new();
         if let Some(dc) = dep_coords {
             flown_pts.push(dc);
@@ -2256,8 +2741,8 @@ fn build_flight_map_item(
                 push_dedup_waypoint(&mut flown_pts, c, idx == 0);
             }
         }
-        if let Some(lc) = live_coords {
-            push_dedup_waypoint(&mut flown_pts, lc, track_history.is_empty());
+        if let Some(rc) = radar_coords {
+            push_dedup_waypoint(&mut flown_pts, rc, track_history.is_empty());
         }
         if is_landed {
             if let Some(ac) = arr_coords {
@@ -2276,10 +2761,36 @@ fn build_flight_map_item(
                 ("points", List::derive_iter(pt_items).fit()),
             ]));
         }
+
+        // 2. Estimated oceanic / radar-gap great-circle segment from last radar fix (or origin) to estimated position
+        if is_estimated {
+            let est_start = radar_coords.or(dep_coords);
+            if let (Some((slat, slon)), Some((elat, elon))) = (est_start, display_coords) {
+                let dist = haversine_nm(slat, slon, elat, elon);
+                if dist > 5.0 {
+                    let steps = ((dist / 120.0).ceil() as usize).clamp(4, 16);
+                    let arc = great_circle_arc_points(slat, slon, elat, elon, steps);
+                    for (seg_idx, seg) in split_antimeridian_segments(&arc).into_iter().enumerate()
+                    {
+                        let pt_items: Vec<Item> = seg
+                            .into_iter()
+                            .map(|(la, lo)| {
+                                List::derive_iter(vec![Item::Float(la), Item::Float(lo)]).fit()
+                            })
+                            .collect();
+                        tracks_items.push(assoc_pairs(vec![
+                            ("id", format!("est:{fid}:{seg_idx}").fit()),
+                            ("color", "#60A5FA".to_string().fit()),
+                            ("points", List::derive_iter(pt_items).fit()),
+                        ]));
+                    }
+                }
+            }
+        }
     }
 
     if !is_landed && !is_cancelled {
-        let plan_start = live_coords.or(dep_coords);
+        let plan_start = display_coords.or(dep_coords);
         if let (Some((slat, slon)), Some((alat, alon))) = (plan_start, arr_coords) {
             let dist = haversine_nm(slat, slon, alat, alon);
             if dist > 5.0 {
@@ -2347,6 +2858,8 @@ pub fn build_flight_card_item_with_track(
     let is_landed = matches!(status_low.as_str(), "landed" | "arrived");
     let is_cancelled = matches!(status_low.as_str(), "cancelled" | "canceled");
     let is_airborne = matches!(status_low.as_str(), "en-route" | "active" | "airborne");
+    let resolved = resolve_flight_position(snap, track_history, snap.fetched_at_ms);
+    let is_estimated = resolved.as_ref().is_some_and(|r| r.is_estimated);
 
     let mut subtitle_parts = vec![badge];
     if let Some(airline) = clean_opt(snap.airline_name.as_deref()) {
@@ -2383,10 +2896,14 @@ pub fn build_flight_card_item_with_track(
         snap.arr_estimated.as_deref(),
         snap.arr_actual.as_deref(),
     );
-    let updated = if track_count > 0 {
-        format!("{} · {track_count} pts", format_utc_hhmm(snap.fetched_at_ms))
-    } else {
-        format_utc_hhmm(snap.fetched_at_ms)
+    let updated = match (track_count > 0, is_estimated) {
+        (true, true) => format!(
+            "{} · {track_count} pts · est. pos",
+            format_utc_hhmm(snap.fetched_at_ms)
+        ),
+        (true, false) => format!("{} · {track_count} pts", format_utc_hhmm(snap.fetched_at_ms)),
+        (false, true) => format!("{} · est. pos", format_utc_hhmm(snap.fetched_at_ms)),
+        (false, false) => format_utc_hhmm(snap.fetched_at_ms),
     };
 
     // Note: Scalar keys are intentionally chosen (`from` -> `live` -> `to` -> `updated`) so
@@ -2410,19 +2927,36 @@ pub fn build_flight_card_item_with_track(
     } else {
         None
     };
+    let effective_rem_nm = if is_estimated {
+        resolved.as_ref().and_then(|r| r.remaining_nm)
+    } else {
+        snap.remaining_nm
+            .or_else(|| resolved.as_ref().and_then(|r| r.remaining_nm))
+    };
     let rem_summary = if !is_landed && !is_cancelled {
         format_remaining_time_and_miles(
             remaining_flight_mins_at(snap, snap.fetched_at_ms),
-            snap.remaining_nm,
+            effective_rem_nm,
+            is_estimated,
         )
     } else {
         None
     };
-    let active_pct = snap.progress_pct.filter(|&p| p > 0 && !is_landed && !is_cancelled);
+    let effective_pct = if is_estimated {
+        resolved
+            .as_ref()
+            .and_then(|r| r.progress_pct)
+            .or(snap.progress_pct)
+    } else {
+        snap.progress_pct
+            .or_else(|| resolved.as_ref().and_then(|r| r.progress_pct))
+    };
+    let active_pct = effective_pct.filter(|&p| p > 0 && !is_landed && !is_cancelled);
     if let Some(map_item) = build_flight_map_item(
         flight,
         snap,
         track_history,
+        resolved.as_ref(),
         &from_line,
         &to_line,
         &description,
@@ -2436,7 +2970,11 @@ pub fn build_flight_card_item_with_track(
         pairs.push(("flight_map", map_item));
     }
     if let Some(pct) = active_pct {
-        let label = telemetry.unwrap_or_else(|| "In Flight".to_string());
+        let label = if is_estimated {
+            "Est. position".to_string()
+        } else {
+            telemetry.unwrap_or_else(|| "In Flight".to_string())
+        };
         let detail = match rem_summary {
             Some(ref rem) => format!("{pct}% · {rem}"),
             None => format!("{pct}%"),
@@ -2700,9 +3238,19 @@ fn format_list_text(st: &mut PersistedFlightsState, weave_id: &str, has_airlabs:
     for w in mine {
         let detail = match &w.last_snapshot {
             Some(s) => {
+                let ref_ms = now_epoch_ms().max(s.fetched_at_ms);
+                let resolved = resolve_flight_position(s, &w.track_history, ref_ms);
+                let is_est = resolved.as_ref().is_some_and(|r| r.is_estimated);
+                let rem_nm = if is_est {
+                    resolved.as_ref().and_then(|r| r.remaining_nm)
+                } else {
+                    s.remaining_nm
+                        .or_else(|| resolved.as_ref().and_then(|r| r.remaining_nm))
+                };
                 let rem_part = format_remaining_time_and_miles(
-                    remaining_flight_mins_at(s, now_epoch_ms().max(s.fetched_at_ms)),
-                    s.remaining_nm,
+                    remaining_flight_mins_at(s, ref_ms),
+                    rem_nm,
+                    is_est,
                 )
                 .map(|r| format!(" · {r}"))
                 .unwrap_or_default();
@@ -2847,7 +3395,8 @@ async fn poll_watch_entry(
                     && prev.status.eq_ignore_ascii_case("en-route")
                     && prev.altitude_ft.unwrap_or(99_999) < 4000
                     && prev.remaining_nm.is_some_and(|nm| nm < 25)
-                    && now_ms.saturating_sub(prev.fetched_at_ms) >= 10 * 60 * 1000
+                    && now_ms.saturating_sub(prev.position_updated_ms.unwrap_or(prev.fetched_at_ms))
+                        >= 10 * 60 * 1000
                 {
                     let mut landed = prev.clone();
                     landed.status = "landed".to_string();
@@ -2885,40 +3434,7 @@ async fn poll_watch_entry(
                 match fetch_airlabs_flight(client, api_key, &watch_snap.flight).await {
                     Ok(Some(mut al_snap)) => {
                         if let Some(ref prev) = current {
-                            // Preserve known aircraft identity & gate assignments if omitted on an intermediate poll
-                            al_snap.hex = al_snap.hex.or_else(|| prev.hex.clone());
-                            al_snap.aircraft_icao =
-                                al_snap.aircraft_icao.or_else(|| prev.aircraft_icao.clone());
-                            al_snap.reg_number =
-                                al_snap.reg_number.or_else(|| prev.reg_number.clone());
-                            al_snap.flight_icao =
-                                al_snap.flight_icao.or_else(|| prev.flight_icao.clone());
-                            al_snap.dep_terminal =
-                                al_snap.dep_terminal.or_else(|| prev.dep_terminal.clone());
-                            al_snap.dep_gate =
-                                al_snap.dep_gate.or_else(|| prev.dep_gate.clone());
-                            al_snap.arr_terminal =
-                                al_snap.arr_terminal.or_else(|| prev.arr_terminal.clone());
-                            al_snap.arr_gate =
-                                al_snap.arr_gate.or_else(|| prev.arr_gate.clone());
-                            al_snap.arr_baggage =
-                                al_snap.arr_baggage.or_else(|| prev.arr_baggage.clone());
-                            // Do not downgrade live ADS-B airborne status back to scheduled
-                            if prev.status.eq_ignore_ascii_case("en-route")
-                                && prev.altitude_ft.unwrap_or(0) > 400
-                                && al_snap.status.eq_ignore_ascii_case("scheduled")
-                            {
-                                al_snap.status = "en-route".to_string();
-                            }
-                            // Preserve fresher ADS-B position if AirLabs had none
-                            if al_snap.lat.is_none() {
-                                al_snap.lat = prev.lat;
-                                al_snap.lon = prev.lon;
-                                al_snap.altitude_ft = al_snap.altitude_ft.or(prev.altitude_ft);
-                                al_snap.ground_speed_kt =
-                                    al_snap.ground_speed_kt.or(prev.ground_speed_kt);
-                                al_snap.heading_deg = al_snap.heading_deg.or(prev.heading_deg);
-                            }
+                            al_snap = merge_airlabs_with_previous(prev, al_snap, got_live_adsb);
                         }
                         enrich_snapshot_with_route_and_eta(&mut al_snap, route_info.as_ref());
                         current = Some(al_snap);
@@ -2927,6 +3443,45 @@ async fn poll_watch_entry(
                     Ok(None) => {}
                     Err(err) => {
                         eprintln!("[flights] AirLabs poll error for {key}: {err}");
+                    }
+                }
+            }
+        }
+
+        // 3b. Silent oceanic / radar-gap refresh (0 API calls, 0 fake track points):
+        // When airborne without live ADS-B for >= 8 min, advance the estimated map position,
+        // progress bar, and countdown smoothly every 3 minutes between AirLabs polls.
+        if !updated && !got_live_adsb {
+            if let Some(ref prev) = current {
+                let is_airborne = matches!(
+                    prev.status.to_ascii_lowercase().as_str(),
+                    "en-route" | "active" | "airborne"
+                );
+                let due_est_refresh = now_ms.saturating_sub(prev.fetched_at_ms)
+                    >= OCEANIC_ESTIMATE_REFRESH_SECS * 1000;
+                let within_eta_window = prev
+                    .arr_estimated_ts
+                    .or(prev.arr_scheduled_ts)
+                    .is_none_or(|ats| now_secs <= ats + 45 * 60);
+                if is_airborne && due_est_refresh && within_eta_window {
+                    if let Some(res) =
+                        resolve_flight_position(prev, &watch_snap.track_history, now_ms)
+                    {
+                        if res.is_estimated {
+                            let mut refreshed = prev.clone();
+                            refreshed.fetched_at_ms = now_ms;
+                            if let Some(pct) = res.progress_pct {
+                                refreshed.progress_pct = Some(pct);
+                            }
+                            if let Some(rem_nm) = res.remaining_nm {
+                                refreshed.remaining_nm = Some(rem_nm);
+                            }
+                            if let Some(rem_m) = remaining_flight_mins_at(&refreshed, now_ms) {
+                                refreshed.eta_remaining_mins = Some(rem_m);
+                            }
+                            current = Some(refreshed);
+                            updated = true;
+                        }
                     }
                 }
             }
@@ -3887,5 +4442,175 @@ mod tests {
         let air_entries2 = extract_assoc_entries(&air_card2).expect("airborne card2 assoc");
         let bar_entries2 = extract_assoc_entries(air_entries2.get("progress").unwrap()).expect("ProgressBar assoc2");
         assert_eq!(item_as_str(bar_entries2.get("detail").unwrap()).as_deref(), Some("62% · 1h 15m · 150 mi left"));
+    }
+
+    #[test]
+    fn oceanic_radar_gap_projects_estimated_position_matching_progress_bar() {
+        let nf = parse_flight_code("UA123", Some("2027-01-02")).unwrap();
+        let dep_ts = 1_798_876_980i64; // 08:03 UTC
+        let last_radar_ms = (dep_ts + 75 * 60) * 1000; // 09:18 UTC off west coast of Ireland
+        let now_ms = (dep_ts + 248 * 60) * 1000; // 12:11 UTC (4h 08m elapsed)
+        let arr_ts = dep_ts + 469 * 60; // 15:52 UTC (3h 41m left)
+
+        let last_pt = TrackPoint {
+            lat: 54.5,
+            lon: -11.0,
+            altitude_ft: Some(36000),
+            ground_speed_kt: Some(438),
+            heading_deg: Some(295.0),
+            vertical_rate_fpm: Some(0),
+            on_ground: Some(false),
+            hex: Some("a27b89".to_string()),
+            timestamp_ms: last_radar_ms,
+            source: "adsb.lol".to_string(),
+        };
+        // Duplicate stationary coordinate repeated 15m later must NOT be emitted as a new track point
+        let mut dup_pt = last_pt.clone();
+        dup_pt.timestamp_ms = now_ms;
+        assert!(
+            !should_emit_track_point(Some(&last_pt), &dup_pt),
+            "identical stale coordinate should never emit a duplicate track point"
+        );
+
+        let mut snap = FlightSnapshot {
+            flight_iata: "UA123".to_string(),
+            flight_icao: Some("UAL123".to_string()),
+            flight_date: "2027-01-02".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+            aircraft_icao: Some("B789".to_string()),
+            reg_number: Some("N25982".to_string()),
+            status: "en-route".to_string(),
+            dep_iata: Some("LHR".to_string()),
+            arr_iata: Some("EWR".to_string()),
+            dep_actual: Some("2027-01-02 08:03".to_string()),
+            dep_actual_ts: Some(dep_ts),
+            arr_estimated: Some("2027-01-02 10:52".to_string()),
+            arr_estimated_ts: Some(arr_ts),
+            progress_pct: Some(54),
+            lat: Some(54.5),
+            lon: Some(-11.0),
+            altitude_ft: Some(36000),
+            ground_speed_kt: Some(438),
+            heading_deg: Some(295.0),
+            position_updated_ms: Some(last_radar_ms),
+            source: "airlabs".to_string(),
+            fetched_at_ms: now_ms,
+            ..Default::default()
+        };
+        enrich_snapshot_with_route_and_eta(&mut snap, None);
+
+        // Estimated remaining distance should match ~54% across LHR->EWR (~1380 nm / ~1590 mi),
+        // NOT the stale 2471 nm / 2844 mi from Ireland!
+        let rem_nm = snap.remaining_nm.expect("estimated remaining_nm");
+        assert!(
+            (1300..=1500).contains(&rem_nm),
+            "expected mid-Atlantic remaining_nm (~1380 nm), got {rem_nm}"
+        );
+        assert_eq!(snap.progress_pct, Some(54));
+
+        // Build card and inspect embedded map marker, tracks, progress bar, and updated footer
+        let card = build_flight_card_item_with_track(&nf, &snap, &[last_pt.clone()], 116, false, None);
+        let entries = extract_assoc_entries(&card).expect("card assoc");
+        let bar = extract_assoc_entries(entries.get("progress").unwrap()).expect("ProgressBar");
+        assert_eq!(
+            item_as_str(bar.get("label").unwrap()).as_deref(),
+            Some("Est. position")
+        );
+        let detail = item_as_str(bar.get("detail").unwrap()).unwrap();
+        assert!(
+            detail.starts_with("54% · 3h 41m · ~") && detail.ends_with(" mi left"),
+            "unexpected oceanic progress detail: {detail}"
+        );
+        assert!(
+            !detail.contains("2844"),
+            "stale Ireland miles should not appear: {detail}"
+        );
+        let updated = item_as_str(entries.get("updated").unwrap()).unwrap();
+        assert!(
+            updated.contains("116 pts · est. pos"),
+            "expected est. pos indicator in updated line, got: {updated}"
+        );
+
+        let map = extract_assoc_entries(entries.get("flight_map").unwrap()).expect("Map");
+        let Item::List(items) = map.get("items").unwrap() else {
+            panic!("expected items list");
+        };
+        let ac_marker = items
+            .iter()
+            .filter_map(extract_assoc_entries)
+            .find(|m| item_as_str(m.get("title").unwrap()).as_deref() == Some("UA123"))
+            .expect("UA123 aircraft marker");
+        let ac_lon = match ac_marker.get("lon").unwrap() {
+            Item::Float(f) => *f,
+            other => panic!("expected float lon, got {other:?}"),
+        };
+        assert!(
+            (-52.0..=-32.0).contains(&ac_lon),
+            "expected UA123 pin projected to mid-Atlantic (~-42°W), got {ac_lon}"
+        );
+
+        let Item::List(tracks) = map.get("tracks").unwrap() else {
+            panic!("expected tracks list");
+        };
+        let track_ids: Vec<String> = tracks
+            .iter()
+            .filter_map(extract_assoc_entries)
+            .filter_map(|t| t.get("id").and_then(item_as_str))
+            .collect();
+        assert!(track_ids.iter().any(|id| id.starts_with("flown:")));
+        assert!(
+            track_ids.iter().any(|id| id.starts_with("est:")),
+            "expected estimated oceanic segment track, got: {track_ids:?}"
+        );
+        assert!(track_ids.iter().any(|id| id.starts_with("route:")));
+
+        // Legacy snapshot without position_updated_ms (e.g. AirLabs stale coords with fresh `updated`)
+        // should ALSO detect the huge oceanic divergence and project to mid-Atlantic.
+        let mut legacy_snap = snap.clone();
+        legacy_snap.position_updated_ms = None;
+        let legacy_res =
+            resolve_flight_position(&legacy_snap, &[last_pt, dup_pt], now_ms).expect("legacy resolve");
+        assert!(legacy_res.is_estimated);
+        assert!(
+            (-52.0..=-32.0).contains(&legacy_res.lon),
+            "expected legacy oceanic recovery to project mid-Atlantic, got {}",
+            legacy_res.lon
+        );
+
+        // AirLabs merge must NOT overwrite fresher live ADS-B coords or reset staleness clock on repeated coords
+        let mut al_stale = snap.clone();
+        al_stale.fetched_at_ms = now_ms + 15 * 60 * 1000;
+        al_stale.position_updated_ms = Some(now_ms + 15 * 60 * 1000);
+        al_stale.aircraft_icao = Some("A319".to_string());
+        let merged_stale = merge_airlabs_with_previous(&snap, al_stale, false);
+        assert_eq!(
+            merged_stale.position_updated_ms,
+            Some(last_radar_ms),
+            "repeated unmoved AirLabs coordinates must preserve original radar timestamp"
+        );
+
+        // When live ADS-B returns near Newfoundland/Canada, position snaps back to live radar!
+        let live_reentry = AdsbObservation {
+            hex: Some("a27b89".to_string()),
+            flight_icao: Some("UAL123".to_string()),
+            reg_number: Some("N25982".to_string()),
+            aircraft_icao: Some("B789".to_string()),
+            lat: Some(46.5),
+            lon: Some(-61.0),
+            altitude_ft: Some(38000),
+            ground_speed_kt: Some(452),
+            heading_deg: Some(242.0),
+            vertical_rate_fpm: Some(0),
+            on_ground: Some(false),
+            position_updated_ms: Some(now_ms + 90 * 60 * 1000),
+            source: "adsb.lol".to_string(),
+            fetched_at_ms: now_ms + 90 * 60 * 1000,
+        };
+        let mut reentered = merge_adsb_into_snapshot(Some(&snap), &nf, &live_reentry);
+        enrich_snapshot_with_route_and_eta(&mut reentered, None);
+        let res_live = resolve_flight_position(&reentered, &[], reentered.fetched_at_ms)
+            .expect("live re-entry");
+        assert!(!res_live.is_estimated, "fresh ADS-B must immediately resume live tracking");
+        assert!((res_live.lat - 46.5).abs() < 1e-4 && (res_live.lon - (-61.0)).abs() < 1e-4);
     }
 }
