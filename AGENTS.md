@@ -1,5 +1,11 @@
 # `subverse` Project Guidelines
 
+## Design Principles (`PRINCIPLES.md`)
+
+Follow the architectural intent and design principles below (maintained in [`PRINCIPLES.md`](PRINCIPLES.md) and expanded inline on every prompt; update [`PRINCIPLES.md`](PRINCIPLES.md) whenever core design decisions evolve, keeping it concise within the always-on rules budget):
+
+@[PRINCIPLES.md](PRINCIPLES.md)
+
 ## Architecture Map (`ARCHITECTURE.md`)
 
 Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before doing broad codebase searches—it maps every module in `subverse_core/`, `desktop/`, and `android/`, plus cross-platform checklists.
